@@ -183,10 +183,11 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     ModelState& st = rt_.state();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     StepIo io;
-    io.T         = T;
-    io.tokens    = in_dev_->tokens;
-    io.positions = in_dev_->positions;
-    io.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    io.T              = T;
+    io.tokens         = in_dev_->tokens;
+    io.positions      = in_dev_->positions;
+    io.pass           = T == 1 ? Pass::Decode : Pass::Verify;
+    io.rope_delta_dev = &in_dev_->rope_delta;
     fwd.embed(io, s);
     for (int32_t l = 0; l < dims::kLayers; ++l) fwd.layer(l, io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -332,6 +333,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->seq        = seq;
     in_host_->draft_kind = mtp_drafts && k > 0 && k <= last_mtp_count_ &&
                            std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
+    in_host_->rope_delta = rt_.rope_delta();
 
     if (graph && !graphs_[std::size_t(T)]) {
         auto& g = graphs_[std::size_t(T)];
