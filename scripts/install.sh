@@ -473,10 +473,11 @@ else
   }
   ensure_link lib "$CUDA_HOME/lib64"
   ensure_link libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
+  ensure_link libcublas.so.13 "$CUDA_HOME/lib/libcublas.so"
   ensure_link libcublasLt.so.13 "$CUDA_HOME/lib/libcublasLt.so"
-  for file in bin/nvcc include/cuda_runtime.h include/cuda_fp8.h include/cublasLt.h include/nvtx3/nvToolsExt.h \
+  for file in bin/nvcc include/cuda_runtime.h include/cuda_fp8.h include/cublas_v2.h include/cublasLt.h include/nvtx3/nvToolsExt.h \
     include/crt/host_config.h include/cccl/cuda/std/version nvvm/libdevice/libdevice.10.bc lib/libcudart.so.13 \
-    lib/libcublasLt.so.13; do
+    lib/libcublas.so.13 lib/libcublasLt.so.13; do
     [[ -f "$CUDA_HOME/$file" ]] || fail "Incomplete CUDA toolkit: $file is missing. Rerun the installation."
   done
   [[ "$("$CUDA_HOME/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
