@@ -212,6 +212,7 @@ constexpr int TN = 128, BK = 64, AS = 3, NT = 256, KCH = BK / 8;
 
 __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_val) {
     std::uint32_t r;
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1)
     asm("{\n"
         ".reg .b8 b0;\n"
         "cvt.u8.u32 b0, %1;\n"
@@ -219,6 +220,18 @@ __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_v
         "}"
         : "=r"(r)
         : "r"(byte_val));
+#else
+    std::uint32_t f;
+    asm("{\n"
+        ".reg .b8 b0;\n"
+        "cvt.u8.u32 b0, %1;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "}"
+        : "=r"(f)
+        : "r"(byte_val));
+    const __nv_bfloat162 v = __float22bfloat162_rn(__half22float2(*reinterpret_cast<const __half2*>(&f)));
+    r = *reinterpret_cast<const std::uint32_t*>(&v);
+#endif
     return r;
 }
 

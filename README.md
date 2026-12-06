@@ -46,6 +46,22 @@ Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, CUDA 13.4) with `satellitedown/Q
 - Verified bit-exact greedy `T=3` parity across eager (`--spec none --no-cuda-graph`), CUDA-graphed MTP, and CUDA-graphed DFlash2 (`0` char diff), plus exact multi-turn prefix-cache snapshot reuse in `qwengine-serve`.
 - On `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`, `T=3` preserves abliteration cleanly (`20–21/340` actual refusals vs `23/340` at `T=1`, `Math 20/20`, `Code 12/12`, `MCQ 12/12`) and reaches **100.0% uncapped accuracy across 120 paired AIME 2024+2025 trials** (`105/105` uncapped with MIT Phase-A; `107/120` total / `107/107` uncapped with Stage-2 GSPO RLVR, vs `105/120` / `105/108` at `T=1`).
 
+### Measured Performance (DGX Spark / NVIDIA GB10)
+
+Measured on NVIDIA DGX Spark (GB10 `sm_121a`, `aarch64`, 128 GB LPDDR5X unified memory, CUDA 13.4.92 on Driver 580.178) with `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` + `RadixArk/Qwen4-35B-A3B-Dflash2`, `--kv k8v8`, `--dense fp8`, `--prefill-chunk 4096`:
+
+| Workload | `--spec none` | `--spec auto` (MTP) | `--spec auto` / `dflash` (DFlash2) | DFlash2 Acceptance |
+|---|---:|---:|---:|---|
+| `coding-turn1` (greedy) | 76.8 tok/s | 143.0 tok/s | **214.5 tok/s** (`auto`) | 4.12 a/r (`5.12 tok/rd`) |
+| `coding-turn2` (greedy) | 76.7 tok/s | 131.5 tok/s | **151.7 tok/s** (`auto`) | 2.66 a/r (`3.66 tok/rd`) |
+| `coding-turn1` (`--sample`) | — | — | **182.8 tok/s** (`dflash`) | 3.41 a/r (`4.41 tok/rd`) |
+| `pp1024+tg256` | — | 107.6 tok/s | **119.0 tok/s** (`auto`, 3,502 pp) | 1.79 DF / 4.00 lkp |
+| `pp4096+tg256` | — | 276.5 tok/s | **274.7 tok/s** (`auto`, 3,505 pp) | 6.31 lkp |
+| `pp16384+tg256` | — | 288.4 tok/s | **287.5 tok/s** (`auto`, 3,424 pp) | 6.53 lkp |
+
+- CUDA-graph step latency (`qwengine-profile`): **14.63 ms** (`T=1`), **18.15 ms** (`T=4 verify+DFlash2`), **20.78 ms** (`T=8 verify+DFlash2`).
+- Cold startup time: **3.4–3.7 s** (`21.19 GiB` GPU + `19.07 GiB` PLE; 128 GB unified RAM automatically places PLE in VRAM).
+
 ## Quick Install (RTX 5090, Linux x86_64)
 
 No system CUDA toolkit or Python setup required — the installer pulls a private CUDA 13.4 toolkit via `uv`, builds `qwengine`, installs the P0 NVIDIA profile, and downloads & SHA-256-verifies `satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated` (`46.1 GB`):
@@ -67,23 +83,34 @@ In the menu:
 
 ## Requirements
 
-- NVIDIA Blackwell GPU (`sm_120a`, e.g. RTX 5090 32 GB or RTX PRO 6000 96 GB, >= 32 GB VRAM, driver >= 580)
-- >= 32 GB system RAM (64 GB recommended on 32 GB GPUs so the 19.1 GiB PLE table stays hot in the Linux page cache; 48–96+ GB GPUs automatically place PLE in VRAM)
-- Linux x86_64, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.4)
+- NVIDIA Blackwell GPU: `sm_120a` (e.g. RTX 5090 32 GB or RTX PRO 6000 96 GB, >= 32 GB VRAM) or **DGX Spark** (**NVIDIA GB10**, `sm_121a`, 128 GB unified memory), driver >= 580
+- >= 32 GB system RAM (64 GB recommended on 32 GB GPUs so the 19.1 GiB PLE table stays hot in the Linux page cache; 48–96+ GB GPUs and DGX Spark automatically place PLE in VRAM)
+- Linux `x86_64` or `aarch64`, `git`, `curl`, C++20 compiler (GCC <= 16 for CUDA 13.x)
 
 ## Manual Build (Developers)
 
 ```bash
+# RTX 5090 (sm_120a)
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j
+
+# DGX Spark (GB10 sm_121a, system CUDA 13.0+)
+cmake --preset spark
+cmake --build --preset spark -j
 ```
 
 To build and run the unit & GPU kernel tests:
 
 ```bash
+# RTX 5090
 cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j
 ctest --preset dev --output-on-failure
+
+# DGX Spark
+cmake --preset spark-dev
+cmake --build --preset spark-dev -j
+ctest --preset spark-dev --output-on-failure
 ```
 
 ## Download Checkpoint

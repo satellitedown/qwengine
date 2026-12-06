@@ -75,7 +75,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
             std::vector<int32_t> vocab;
-            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+            if (!ec && (bytes == 8192 * sizeof(int32_t) || bytes == 16384 * sizeof(int32_t) ||
+                        bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
                 vocab.resize(bytes / sizeof(int32_t));
                 std::ifstream in(vocab_path, std::ios::binary);
                 if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
@@ -84,14 +85,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             } else {
                 // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
-                // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
+                // <tool_call>, etc.). Target verification always uses the full 248,320-row lm_head.
                 int32_t draft_vocab_size = kDefaultDraftVocab;
-                if (has_dflash) {
-                    if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
-                        const int v = std::atoi(env);
-                        if (v == 32768 || v == 49152) draft_vocab_size = v;
-                    }
+                const char* env = std::getenv("QWENGINE_DRAFT_VOCAB");
+                if (!env && has_dflash) env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB");
+                if (env) {
+                    const int v = std::atoi(env);
+                    if (v == 8192 || v == 16384 || v == 32768 || v == 49152) draft_vocab_size = v;
                 }
                 constexpr int32_t kSpecialBase  = 248044;
                 constexpr int32_t kSpecialCount = 32;

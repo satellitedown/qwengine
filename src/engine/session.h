@@ -32,7 +32,7 @@ class ModelRuntime;
 namespace qwengine::engine {
 
 // Minimum distance between snapshots taken at prefill chunk boundaries.
-inline constexpr std::int32_t kSnapshotInterval = 4096;
+inline constexpr std::int32_t kSnapshotInterval = 2048;
 
 // Longest common prefix of two token sequences.
 [[nodiscard]] std::size_t common_prefix(std::span<const std::int32_t> a,

@@ -20,6 +20,8 @@ void launch_a16_n(const Fp8Call& call) {
 }
 } // namespace
 
+const Fp8ShapeEntry kFp8N8192K2048Head{8192, 2048, kKind, launch_a16_n<8192>, nullptr, kFp8AutoNeverA8};
+const Fp8ShapeEntry kFp8N16384K2048{16384, 2048, kKind, launch_a16_n<16384>, nullptr, kFp8AutoNeverA8};
 const Fp8ShapeEntry kFp8N32768K2048{32768, 2048, kKind, launch_a16_n<32768>, nullptr, kFp8AutoNeverA8};
 const Fp8ShapeEntry kFp8N49152K2048{49152, 2048, kKind, launch_a16_n<49152>, nullptr, kFp8AutoNeverA8};
 } // namespace qwengine::kernels::detail

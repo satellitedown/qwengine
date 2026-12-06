@@ -116,6 +116,8 @@ QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-models/$profile_directory}
 QWENGINE_DFLASH_DIR="$(absolute "${QWENGINE_DFLASH_DIR-}")"
 if [[ -z "$QWENGINE_DFLASH_DIR" && -f "$QWENGINE_MODEL_DIR/dflash2/config.json" ]]; then
   QWENGINE_DFLASH_DIR="$QWENGINE_MODEL_DIR/dflash2"
+elif [[ -z "$QWENGINE_DFLASH_DIR" && -f "$ROOT/models/Qwen4-35B-A3B-Dflash2/config.json" ]]; then
+  QWENGINE_DFLASH_DIR="$ROOT/models/Qwen4-35B-A3B-Dflash2"
 fi
 QWENGINE_LOOP_DIR="$(absolute "${QWENGINE_LOOP_DIR-}")"
 QWENGINE_LOOP_DEPTH="${QWENGINE_LOOP_DEPTH-}"
@@ -331,8 +333,14 @@ cmd_status() {
     say "Health:  port $PORT is used by another program"
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then
-    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null \
-      | sed 's/^/GPU:     /' || true
+    local gpu_line
+    gpu_line="$(nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null || true)"
+    if [[ -n "$gpu_line" ]]; then
+      printf '%s\n' "$gpu_line" | sed 's/^/GPU:     /'
+      if [[ "$gpu_line" == *"[N/A]"* && -r /proc/meminfo ]]; then
+        awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t>0) printf "RAM:     %.1f / %.1f GiB used (unified)\n", (t-a)/1048576, t/1048576}' /proc/meminfo
+      fi
+    fi
   fi
   return "$code"
 }

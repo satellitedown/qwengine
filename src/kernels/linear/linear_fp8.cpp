@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@ const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048
                          &detail::kFp8N2048K512,         &detail::kFp8N256K8192,
                          &detail::kFp8N8192K256,         &detail::kFp8N8192K2048,
                          &detail::kFp8N2048K2048,        &detail::kFp8N248320K2048,
+                         &detail::kFp8N8192K2048Head,    &detail::kFp8N16384K2048,
                          &detail::kFp8N32768K2048,       &detail::kFp8N49152K2048,
                          &detail::kFp8N512K2048,         &detail::kFp8N2560K2048,
                          &detail::kFp8N12288K2048SwiGlu, &detail::kFp8N2048K6144,
@@ -45,6 +47,17 @@ const Fp8ShapeEntry& require_shape(std::int32_t n, std::int32_t k) {
                                     " K=" + std::to_string(k));
     }
     return *shape;
+}
+
+std::int32_t env_a8_min_tokens() {
+    static const std::int32_t threshold = [] {
+        if (const char* v = std::getenv("QWENGINE_FP8_A8_MIN_TOKENS")) {
+            const int n = std::atoi(v);
+            if (n > 0) return static_cast<std::int32_t>(n);
+        }
+        return std::numeric_limits<std::int32_t>::max();
+    }();
+    return threshold;
 }
 
 bool aligned(const void* p, std::uintptr_t a) {
@@ -107,7 +120,11 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
 
     bool use_a8 = false;
     switch (path) {
-    case Fp8LinearPath::Auto: use_a8 = shape.a8 != nullptr && tokens >= shape.a8_min_tokens; break;
+    case Fp8LinearPath::Auto: {
+        const std::int32_t thresh = std::min(shape.a8_min_tokens, env_a8_min_tokens());
+        use_a8 = shape.a8 != nullptr && tokens >= thresh;
+        break;
+    }
     case Fp8LinearPath::A16: use_a8 = false; break;
     case Fp8LinearPath::A8:
         if (shape.a8 == nullptr) throw std::invalid_argument("linear_fp8: shape has no A8 path");

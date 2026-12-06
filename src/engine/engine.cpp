@@ -339,7 +339,16 @@ void Engine::Impl::start_runtime() {
                                    engine::SpeculationController::kMaxLookupDrafts));
     controller_ = std::make_unique<engine::SpeculationController>(
         to_mode(options.speculative.backend), max_mtp, max_look);
-    sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    std::uint32_t snapshot_slots = options.snapshots;
+    int integrated = 0;
+    if (snapshot_slots == EngineOptions{}.snapshots &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, options.device) == cudaSuccess &&
+        integrated != 0 && total >= (64ull << 30)) {
+        // Unified-memory GPUs with ample RAM (e.g. DGX Spark 128 GB): keep more lazy prefix
+        // snapshots for multi-turn agentic / tool-calling reuse.
+        snapshot_slots = 32;
+    }
+    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -364,7 +373,7 @@ void Engine::Impl::start_runtime() {
     memory.host_embed_bytes     = rt_->weights().host_bytes();
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();
     memory.host_pinned_bytes    = rt_->host_pinned_bytes();
-    memory.snapshot_slots       = options.snapshots;
+    memory.snapshot_slots       = snapshot_slots;
     available                   = true;
 }
 
