@@ -31,6 +31,13 @@ struct Fp8Weight {
     std::int32_t n = 0, k = 0;
 };
 
+struct Nvfp4DraftHead {
+    const std::uint8_t* codes  = nullptr;  // [n][k/2] E2M1 packed nibbles
+    const std::uint8_t* scales = nullptr;  // [n][k/16] E4M3 group-16 scales
+    const float* row_scales    = nullptr;  // [n] FP32 per-row global scale
+    std::int32_t n = 0, k = 0;
+};
+
 struct Bf16Weight {
     const __nv_bfloat16* data = nullptr;
     std::int32_t n = 0, k = 0;
@@ -154,7 +161,17 @@ public:
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
     void update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     void update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
+    void build_nvfp4_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
+    [[nodiscard]] const Nvfp4DraftHead& nvfp4_draft_head() const noexcept {
+        return nvfp4_draft_head_;
+    }
+    [[nodiscard]] bool has_draft_head() const noexcept {
+        return draft_head_.codes != nullptr || nvfp4_draft_head_.codes != nullptr;
+    }
+    [[nodiscard]] std::int32_t draft_head_rows() const noexcept {
+        return nvfp4_draft_head_.codes ? nvfp4_draft_head_.n : draft_head_.n;
+    }
     [[nodiscard]] const std::int32_t* draft_vocab() const noexcept { return draft_vocab_; }
 
     [[nodiscard]] std::uint64_t dense_vram_bytes() const noexcept {
@@ -181,6 +198,7 @@ private:
     EmbeddingTable embedding_;
     DeviceBuffer draft_;
     Fp8Weight draft_head_;
+    Nvfp4DraftHead nvfp4_draft_head_;
     const std::int32_t* draft_vocab_ = nullptr;
     WeightsLoadStats stats_;
 };

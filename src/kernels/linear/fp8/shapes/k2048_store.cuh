@@ -22,6 +22,12 @@ using Tile8          = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
                                             Fp8A16KSplitCache::Streaming,
                                             Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 using Tile16         = Fp8A16KSplitSchedule<8, 16, 2>;
+using Tile32         = Fp8A16KSplitSchedule<4, 32, 2, Fp8A16KSplitCache::Default,
+                                            Fp8A16KSplitCache::Streaming,
+                                            Fp8A16KSplitActivationStage::ActiveOnly, 2>;
+using Tile64         = Fp8A16KSplitSchedule<4, 64, 2, Fp8A16KSplitCache::Default,
+                                            Fp8A16KSplitCache::Streaming,
+                                            Fp8A16KSplitActivationStage::ActiveOnly, 1>;
 
 template <int N, bool MmaTile8 = false>
 void launch_a16_tile(const Fp8Call& call) {
@@ -36,16 +42,24 @@ void launch_a16_tile(const Fp8Call& call) {
             return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
         }
     }
-    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+    if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+    if (call.tokens <= 32) return launch_fp8_ksplit<Geometry, kKind, 32, Tile32>(call);
+    return launch_fp8_ksplit<Geometry, kKind, 64, Tile64>(call);
 }
 
-// A16 for any T: SIMT/GEMV for T <= 8 (bit-exact across T=1..8), K-split for T <= 16, tiled A16 GEMM above.
+// A16 for any T: SIMT/GEMV for T <= 8, K-split MMA for T <= 32 (and T <= 64 when N <= 2048),
+// tiled A16 GEMM above (high CTA count + multi-stage pipelining for wide N > 2048 at T = 64).
 template <int N, bool MmaTile8 = false>
 void launch_a16(const Fp8Call& call) {
+    using Geometry = Fp8Geometry<N, 2048>;
+    if (call.tokens <= 32) {
+        return launch_a16_tile<N, MmaTile8>(call);
+    }
     if constexpr (N <= 2048) {
-        launch_fp8_a16_narrow<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
+        if (call.tokens <= 64) return launch_a16_tile<N, MmaTile8>(call);
+        launch_fp8_a16_narrow<Geometry, kKind, launch_a16_tile<N, MmaTile8>>(call);
     } else {
-        launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8>>(call);
+        launch_fp8_a16_any<Geometry, kKind, launch_a16_tile<N, MmaTile8>>(call);
     }
 }
 

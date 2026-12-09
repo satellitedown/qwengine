@@ -25,10 +25,14 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>;
     return launch_fp8_simt<Geometry, kKind, 16, C16>;
 }
+void launch_a16(const Fp8Call& call) {
+    if (call.tokens <= 8) return select_a16(call.tokens)(call);
+    if (call.tokens <= 64) return launch_fp8_a16_gemm<Geometry, kKind, Fp8A16GemmTile64>(call);
+    launch_fp8_a16_gemm<Geometry, kKind, Fp8A16GemmTile128>(call);
+}
 } // namespace
 
 const Fp8ShapeEntry kFp8N8192K256{
-    8192, 256, kKind, launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16, Geometry>>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 64, Fp8A8DefaultSchedule>,
-    kFp8AutoNeverA8};
+    8192, 256, kKind, launch_a16,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 64, Fp8A8DefaultSchedule>, 128};
 } // namespace qwengine::kernels::detail

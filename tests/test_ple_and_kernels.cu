@@ -7,6 +7,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
+#include "kernels/qsa/qsa.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -386,6 +387,181 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+void test_qsa_k4v4_exactness() {
+    // Verify K4V4 (unrotated native NVFP4 block-16 K+V) fused vs unfused append bit-identity
+    // and attention accuracy against an exact FP64 oracle using Qwen4's fake_quant_compressed_kv.
+    constexpr int32_t kCtx = 128;
+    constexpr int32_t kSeq = 73;  // spans >1 page (64) and >2 chunks (32)
+    constexpr int32_t kD   = 256;
+    constexpr int32_t kH   = 16;
+    constexpr int32_t kKvH = 2;
+    constexpr int32_t kQkvLd = 16 * 2 * 256 + 2 * 256 + 2 * 256;  // 9216
+    constexpr int32_t kOutLd = 16 * 256;                          // 4096
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+    std::vector<__nv_bfloat16> h_qkv(std::size_t(kSeq) * kQkvLd);
+    std::vector<float> h_qn(kD), h_kn(kD);
+    std::vector<int32_t> h_pos(kSeq);
+    for (auto& v : h_qkv) v = __float2bfloat16(ndist(rng));
+    for (auto& v : h_qn) v = 1.0f + 0.1f * ndist(rng);
+    for (auto& v : h_kn) v = 1.0f + 0.1f * ndist(rng);
+    for (int32_t t = 0; t < kSeq; ++t) h_pos[t] = t;
+
+    DeviceBuffer d_qkv(h_qkv.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer d_qn(kD * sizeof(float)), d_kn(kD * sizeof(float));
+    DeviceBuffer d_pos(kSeq * sizeof(int32_t));
+    CUDA_CHECK(cudaMemcpy(d_qkv.p, h_qkv.data(), d_qkv.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qn.p, h_qn.data(), d_qn.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kn.p, h_kn.data(), d_kn.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+    // 1. Compare fused qsa_qk_norm_rope_kv_append(K4V4) vs unfused qsa_qk_norm_rope + qsa_kv_append(K4V4)
+    const std::size_t kv_bytes = qsa_kv_layer_bytes(QsaKvFormat::K4V4, kCtx);
+    require(qsa_kv_bytes_per_token(QsaKvFormat::K4V4) == 576, "K4V4 bytes/tok must be 576");
+    DeviceBuffer d_kv_fused(kv_bytes), d_kv_unfused(kv_bytes);
+    d_kv_fused.fill(0);
+    d_kv_unfused.fill(0);
+    QsaKvCache c_fused   = qsa_kv_cache_view(QsaKvFormat::K4V4, d_kv_fused.p, kCtx);
+    QsaKvCache c_unfused = qsa_kv_cache_view(QsaKvFormat::K4V4, d_kv_unfused.p, kCtx);
+
+    DeviceBuffer d_q1(std::size_t(kSeq) * kH * kD * sizeof(__nv_bfloat16));
+    DeviceBuffer d_q2(std::size_t(kSeq) * kH * kD * sizeof(__nv_bfloat16));
+    DeviceBuffer d_k2(std::size_t(kSeq) * kKvH * kD * sizeof(__nv_bfloat16));
+
+    qsa_qk_norm_rope_kv_append(c_fused, static_cast<const __nv_bfloat16*>(d_qkv.p),
+                               static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                               static_cast<const int32_t*>(d_pos.p), kSeq,
+                               static_cast<__nv_bfloat16*>(d_q1.p), nullptr, nullptr);
+    qsa_qk_norm_rope(static_cast<const __nv_bfloat16*>(d_qkv.p),
+                     static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
+                     static_cast<const int32_t*>(d_pos.p), kSeq,
+                     static_cast<__nv_bfloat16*>(d_q2.p), static_cast<__nv_bfloat16*>(d_k2.p), nullptr);
+    qsa_kv_append(c_unfused, static_cast<const __nv_bfloat16*>(d_k2.p),
+                  static_cast<const __nv_bfloat16*>(d_qkv.p) + 16 * 2 * 256 + 2 * 256, kQkvLd,
+                  static_cast<const int32_t*>(d_pos.p), kSeq, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> h_kv1(kv_bytes), h_kv2(kv_bytes);
+    CUDA_CHECK(cudaMemcpy(h_kv1.data(), d_kv_fused.p, kv_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_kv2.data(), d_kv_unfused.p, kv_bytes, cudaMemcpyDeviceToHost));
+    require(h_kv1 == h_kv2, "K4V4 fused vs unfused KV cache bytes differ!");
+
+    // 2. Build FP64 fake-quantized reference K, V (exact Qwen4 fp4_e4m3_block16 round-trip)
+    std::vector<__nv_bfloat16> h_q(std::size_t(kSeq) * kH * kD);
+    std::vector<__nv_bfloat16> h_k(std::size_t(kSeq) * kKvH * kD);
+    CUDA_CHECK(cudaMemcpy(h_q.data(), d_q2.p, d_q2.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_k.data(), d_k2.p, d_k2.bytes, cudaMemcpyDeviceToHost));
+
+    auto fake_quant_g16 = [](const float* in, double* out) {
+        static constexpr double kE2M1[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+        float amax = 0.0f;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(in[i]));
+        if (amax == 0.0f) {
+            for (int i = 0; i < 16; ++i) out[i] = 0.0;
+            return;
+        }
+        float bounded = std::min(448.0f, std::max(1.0f / 512.0f, amax / 6.0f));
+        __nv_fp8_e4m3 f8(bounded);
+        const float sc = float(f8);
+        for (int i = 0; i < 16; ++i) {
+            float v = in[i] / sc;
+            float sgn = v < 0.0f ? -1.0f : 1.0f;
+            float av = std::min(6.0f, std::fabs(v));
+            // RNE to nearest E2M1 grid point
+            double best = 0.0, best_d = 1e9;
+            for (int j = 0; j < 8; ++j) {
+                double d = std::fabs(double(av) - kE2M1[j]);
+                if (d < best_d || (d == best_d && (j & 1) == 0)) {
+                    best_d = d;
+                    best = kE2M1[j];
+                }
+            }
+            out[i] = double(sgn) * best * double(sc);
+        }
+    };
+
+    std::vector<double> ref_k(std::size_t(kSeq) * kKvH * kD), ref_v(std::size_t(kSeq) * kKvH * kD);
+    for (int t = 0; t < kSeq; ++t) {
+        for (int kh = 0; kh < kKvH; ++kh) {
+            float fk[kD], fv[kD];
+            for (int d = 0; d < kD; ++d) {
+                fk[d] = __bfloat162float(h_k[(t * kKvH + kh) * kD + d]);
+                fv[d] = __bfloat162float(h_qkv[std::size_t(t) * kQkvLd + 16 * 2 * 256 + 2 * 256 + kh * kD + d]);
+            }
+            for (int g = 0; g < 16; ++g) {
+                fake_quant_g16(fk + g * 16, &ref_k[(t * kKvH + kh) * kD + g * 16]);
+                fake_quant_g16(fv + g * 16, &ref_v[(t * kKvH + kh) * kD + g * 16]);
+            }
+        }
+    }
+
+    // 3. Test both prefill (T=kSeq, splits=1) and decode (T=1 at last pos, splits>1)
+    DeviceBuffer d_sel(std::size_t(kSeq) * 512 * sizeof(int32_t));
+    DeviceBuffer d_cnt(std::size_t(kSeq) * sizeof(int32_t));
+    d_sel.fill(0);
+    d_cnt.fill(0);
+    const std::size_t ws_bytes = qsa_attention_workspace_bytes(kSeq);
+    DeviceBuffer d_ws(std::max<std::size_t>(ws_bytes, 256));
+    DeviceBuffer d_out_pre(std::size_t(kSeq) * kOutLd * sizeof(__nv_bfloat16));
+    DeviceBuffer d_out_dec(std::size_t(kOutLd) * sizeof(__nv_bfloat16));
+
+    qsa_attention(c_fused, static_cast<const __nv_bfloat16*>(d_q1.p),
+                  static_cast<const __nv_bfloat16*>(d_qkv.p), static_cast<const int32_t*>(d_pos.p),
+                  static_cast<const int32_t*>(d_sel.p), static_cast<const int32_t*>(d_cnt.p),
+                  kSeq, d_ws.p, d_ws.bytes, static_cast<__nv_bfloat16*>(d_out_pre.p), nullptr);
+    qsa_attention(c_fused, static_cast<const __nv_bfloat16*>(d_q1.p) + (kSeq - 1) * kH * kD,
+                  static_cast<const __nv_bfloat16*>(d_qkv.p) + std::size_t(kSeq - 1) * kQkvLd,
+                  static_cast<const int32_t*>(d_pos.p) + (kSeq - 1),
+                  static_cast<const int32_t*>(d_sel.p), static_cast<const int32_t*>(d_cnt.p),
+                  1, d_ws.p, d_ws.bytes, static_cast<__nv_bfloat16*>(d_out_dec.p), nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_out_pre(std::size_t(kSeq) * kOutLd), h_out_dec(kOutLd);
+    CUDA_CHECK(cudaMemcpy(h_out_pre.data(), d_out_pre.p, d_out_pre.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_out_dec.data(), d_out_dec.p, d_out_dec.bytes, cudaMemcpyDeviceToHost));
+
+    // Compare last token (attending all 73 keys across 2 pages and 3 chunks) against FP64 oracle
+    double err_pre = 0.0, err_dec = 0.0, ref_sq = 0.0;
+    const int qt = kSeq - 1;
+    for (int h = 0; h < kH; ++h) {
+        const int kh = h / 8;
+        std::vector<double> scores(kSeq);
+        double m = -1e30;
+        for (int k = 0; k < kSeq; ++k) {
+            double dot = 0.0;
+            for (int d = 0; d < kD; ++d) {
+                dot += double(__bfloat162float(h_q[(qt * kH + h) * kD + d])) *
+                       ref_k[(k * kKvH + kh) * kD + d];
+            }
+            scores[k] = dot / 16.0;
+            m = std::max(m, scores[k]);
+        }
+        double denom = 0.0;
+        for (int k = 0; k < kSeq; ++k) {
+            scores[k] = std::exp(scores[k] - m);
+            denom += scores[k];
+        }
+        for (int d = 0; d < kD; ++d) {
+            double o = 0.0;
+            for (int k = 0; k < kSeq; ++k) o += (scores[k] / denom) * ref_v[(k * kKvH + kh) * kD + d];
+            double g = double(__bfloat162float(h_qkv[std::size_t(qt) * kQkvLd + h * 2 * kD + kD + d]));
+            double want = o / (1.0 + std::exp(-g));
+            double gp = double(__bfloat162float(h_out_pre[std::size_t(qt) * kOutLd + h * kD + d]));
+            double gd = double(__bfloat162float(h_out_dec[h * kD + d]));
+            err_pre += (gp - want) * (gp - want);
+            err_dec += (gd - want) * (gd - want);
+            ref_sq  += want * want;
+        }
+    }
+    const double rel_pre = std::sqrt(err_pre / ref_sq);
+    const double rel_dec = std::sqrt(err_dec / ref_sq);
+    std::cout << "  qsa_k4v4 vs fp64 fake-quant oracle: prefill rel_rmse=" << rel_pre
+              << " decode_splitk rel_rmse=" << rel_dec << "\n";
+    require(rel_pre < 5e-3 && rel_dec < 5e-3, "qsa_k4v4 accuracy check failed");
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +571,7 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_qsa_k4v4_exactness();
     std::cout << "PASS\n";
     return 0;
 }

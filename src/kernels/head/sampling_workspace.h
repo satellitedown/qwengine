@@ -42,8 +42,6 @@ QWENGINE_SAMPLER_HD inline int sampler_group_count(int partial_blocks) {
     return div_up(partial_blocks, kSamplerPartialsPerGroup);
 }
 
-#undef QWENGINE_SAMPLER_HD
-
 // The multi-block route is deliberately finite: a single final merge tile must hold every group
 // candidate, and at most sixteen columns share one launch.
 inline bool sampler_route_ok(int token_domain, int cols) {
@@ -74,7 +72,7 @@ struct SamplingWorkspaceLayout {
     std::size_t bytes                      = 0;
     std::int32_t partial_stride            = 0;
 
-    [[nodiscard]] SamplingWorkspace bind(void* backing) const {
+    QWENGINE_SAMPLER_HD [[nodiscard]] SamplingWorkspace bind(void* backing) const {
         auto* base = static_cast<unsigned char*>(backing);
         return {
             reinterpret_cast<unsigned long long*>(base + partial_keys),
@@ -87,6 +85,8 @@ struct SamplingWorkspaceLayout {
         };
     }
 };
+
+#undef QWENGINE_SAMPLER_HD
 
 // Requires sampler_route_ok(token_domain, columns).
 inline SamplingWorkspaceLayout make_sampling_workspace_layout(std::int32_t token_domain,

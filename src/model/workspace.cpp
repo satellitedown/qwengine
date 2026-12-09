@@ -61,19 +61,22 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
     best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
   if (o.has_dflash) {
     const int32_t df_ctx = std::min(T, kernels::kDflashRingCapacity);
+    const int32_t df_mb  = std::max<int32_t>(1, o.max_batch);
+    const int32_t df_b   = df_mb * kernels::kDflashBlockSize;
+    const int32_t df_s   = df_mb * kernels::kDflashDraftSlots;
     const LinearShape df_fp8[] = {
         {2048, 10240, LinearEpilogue::StoreBf16, df_ctx},
         {512, 2048, LinearEpilogue::StoreBf16, df_ctx},
-        {2560, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
-        {12288, 2048, LinearEpilogue::SwiGlu, kernels::kDflashBlockSize},
-        {2048, 6144, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {2560, 2048, LinearEpilogue::StoreBf16, df_b},
+        {12288, 2048, LinearEpilogue::SwiGlu, df_b},
+        {2048, 6144, LinearEpilogue::StoreBf16, df_b},
     };
     for (const auto& s : df_fp8) {
       best = std::max(best, kernels::linear_fp8_workspace_bytes(s.n, s.k, s.rows));
       if (o.dense_bf16) best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
     }
     best = std::max(best, kernels::linear_bf16_workspace_bytes(
-                              256, 2048, LinearEpilogue::StoreF32, kernels::kDflashDraftSlots));
+                              256, 2048, LinearEpilogue::StoreF32, df_s));
   }
   if (o.has_loop) {
     const int32_t r = std::max<int32_t>(16, o.loop_rank);
@@ -162,13 +165,14 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
 
   if (o.has_dflash) {
     const int32_t df_ctx = std::min(o.max_tokens, kernels::kDflashRingCapacity);
+    const std::size_t MB = static_cast<std::size_t>(std::max<int32_t>(1, o.max_batch));
     w.dflash_max_ctx_rows = df_ctx;
     w.dflash_feat =
         c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashNumTaps * kernels::kDflashHidden);
     w.dflash_ctx = c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashHidden);
     w.dflash_ctx_kv = c.take<__nv_bfloat16>(std::size_t(df_ctx) * 2 * kernels::kDflashKvDim);
-    constexpr std::size_t B = kernels::kDflashBlockSize;
-    constexpr std::size_t S = kernels::kDflashDraftSlots;
+    const std::size_t B = MB * kernels::kDflashBlockSize;
+    const std::size_t S = MB * kernels::kDflashDraftSlots;
     w.dflash_x = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_n = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_conv_proj = c.take<__nv_bfloat16>(B * 512);
@@ -182,13 +186,13 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_sub_out = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_mlp_h = c.take<__nv_bfloat16>(B * 6144);
     w.dflash_attn_ws =
-        static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes()));
+        static_cast<float*>(c.bytes(MB * kernels::dflash_attn_workspace_bytes()));
     w.dflash_topk_ws =
-        static_cast<unsigned long long*>(c.bytes(kernels::dflash_topk_workspace_bytes()));
+        static_cast<unsigned long long*>(c.bytes(MB * kernels::dflash_topk_workspace_bytes()));
     w.dflash_topk_vals = c.take<float>(S * kernels::kDflashSelectorTopK);
     w.dflash_topk_ids = c.take<int32_t>(S * kernels::kDflashSelectorTopK);
     w.dflash_g = c.take<float>(S * kernels::kDflashSelectorRank);
-    w.dflash_frontier = c.take<int32_t>(4);
+    w.dflash_frontier = c.take<int32_t>(std::max<std::size_t>(4, MB));
     w.dflash_supp_ids = c.take<int32_t>(kernels::kDflashMaxSupplement);
     w.dflash_supp_count = c.take<int32_t>(4);
     w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
@@ -202,6 +206,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
 
   w.linear_ws_bytes = linear_ws_bytes(o);
   w.linear_ws = w.linear_ws_bytes ? c.bytes(w.linear_ws_bytes) : nullptr;
+  // Separate scratch for aux_stream so A8/cuBLASLt on aux never races with main stream linear_ws.
+  w.aux_linear_ws_bytes = (o.max_batch > 1) ? w.linear_ws_bytes : 0;
+  w.aux_linear_ws = w.aux_linear_ws_bytes ? c.bytes(w.aux_linear_ws_bytes) : nullptr;
   w.gdn_ws_bytes = kernels::gdn_prefill_workspace_bytes(o.max_tokens);
   w.gdn_ws = w.gdn_ws_bytes ? c.bytes(w.gdn_ws_bytes) : nullptr;
   w.ple_ws_bytes = kernels::ple_mix_workspace_bytes(o.max_tokens);
@@ -212,7 +219,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   w.sample_ws_bytes = kernels::sampling_workspace_bytes(dims::kVocab, dims::kMaxStepTokens);
   w.sample_ws = w.sample_ws_bytes ? c.bytes(w.sample_ws_bytes) : nullptr;
-  w.accept_ws_bytes = kernels::speculative_accept_workspace_bytes(dims::kVocab, dims::kMaxStepTokens - 1);
+  w.accept_ws_bytes = kernels::speculative_accept_batched_workspace_bytes(
+      dims::kVocab, dims::kMaxStepTokens - 1, std::max<int32_t>(1, o.max_batch));
   w.accept_ws = w.accept_ws_bytes ? c.bytes(w.accept_ws_bytes) : nullptr;
 
   *total = c.off;

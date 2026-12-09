@@ -4,6 +4,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/warp.cuh"
 
@@ -134,7 +135,7 @@ constexpr int kFuseValues    = 8;                       // per lane: one 8-byte 
 constexpr int kFuseSlice     = 32 * kFuseValues;        // 256 values per warp
 constexpr int kFuseRows      = 8;                       // default down rows per cluster
 constexpr int kFuseChunk     = 4;                   // max tokens per register chunk
-constexpr int kFuseMaxTokens = kGrNormDownMaxTokens;
+constexpr int kFuseMaxTokens = 16;
 static_assert(kFuseWarps * kFuseSlice == kHidden);
 
 __device__ __forceinline__ uint2 load_codes_cg(const std::uint8_t* p) {
@@ -193,6 +194,13 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                     const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ xn,
                     float* __restrict__ inj, __nv_bfloat16* __restrict__ r) {
     if constexpr (Exact) tokens = Chunk;
+    const std::int64_t t_base = static_cast<std::int64_t>(blockIdx.y) * Chunk;
+    if (t_base > 0) {
+        x  += t_base * kWidth;
+        xn += t_base * kWidth;
+        if (Inject && inj != nullptr) inj += t_base * 4;
+        r  += t_base * kRLd;
+    }
     cg::cluster_group cluster = cg::this_cluster();
     const int s      = static_cast<int>(cluster.block_rank());
     const int group  = static_cast<int>(blockIdx.x) / 4;
@@ -600,9 +608,11 @@ template <bool Inject, int Chunk, int FuseRows = kFuseRows, bool Exact = (Chunk 
 void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                       const __nv_bfloat16* inject, const std::uint8_t* codes,
                       const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj, __nv_bfloat16* r,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, std::int32_t y_chunks = 1) {
     constexpr int kClusters = kDownRows / FuseRows;
-    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact>, dim3(kClusters * 4),
+    CUDA_CHECK(pdl_launch(gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact>,
+                          dim3(static_cast<unsigned>(kClusters * 4),
+                               static_cast<unsigned>(y_chunks), 1u),
                           dim3(kFuseThreads), 0, stream, X, int(tokens), hc_norm, inject, codes,
                           scales, Xn, inj, r));
 }
@@ -612,6 +622,11 @@ void dispatch_norm_down(const float* X, std::int32_t tokens, const float* hc_nor
                         const __nv_bfloat16* inject, const std::uint8_t* codes,
                         const __nv_bfloat16* scales, __nv_bfloat16* Xn, float* inj,
                         __nv_bfloat16* r, cudaStream_t stream) {
+    if (tokens > 8 && (tokens % 8) == 0) {
+        launch_norm_down<Inject, 8, 8, true>(X, 8, hc_norm, inject, codes, scales, Xn, inj, r,
+                                             stream, tokens / 8);
+        return;
+    }
     if (tokens == 1) {
         launch_norm_down<Inject, 1, 4, true>(X, tokens, hc_norm, inject, codes, scales, Xn, inj, r,
                                              stream);
@@ -647,8 +662,8 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
                   __nv_bfloat16* r, cudaStream_t stream) {
-    if (tokens <= 0 || tokens > kGrNormDownMaxTokens)
-        throw std::invalid_argument("gr_norm_down: tokens must be in [1, 16]");
+    if (tokens <= 0 || tokens > kGrNormDownMaxTokens || (tokens > 16 && (tokens % 8) != 0))
+        throw std::invalid_argument("gr_norm_down: tokens must be in [1, 16] or multiple of 8 <= 64");
     if (X == nullptr || hc_norm == nullptr || Xn == nullptr || down_codes == nullptr ||
         down_scales == nullptr || r == nullptr || (inject != nullptr && inj == nullptr)) {
         throw std::invalid_argument("gr_norm_down: null pointer");
@@ -664,6 +679,171 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
         dispatch_norm_down<false>(X, tokens, hc_norm, nullptr, down_codes, down_scales, Xn,
                                   nullptr, r, stream);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+constexpr int kDownKSplits = 16;  // 8192 / 16 = 512 K per CTA (4 warps x 128 K = 8 MMA steps)
+
+__device__ __forceinline__ std::uint32_t gr_e4m3x2_to_bf16x2(std::uint16_t bits) {
+    __nv_fp8x2_e4m3 fp;
+    fp.__x = static_cast<__nv_fp8x2_storage_t>(bits);
+    const float2 f = static_cast<float2>(fp);
+    return pack_bf16x2(f.x, f.y);
+}
+
+template <int kTileTokens>
+__global__ void __launch_bounds__(128, 4)
+gr_down_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ Xn, int tokens,
+                          const std::uint8_t* __restrict__ codes, float* __restrict__ partials) {
+    constexpr int kWarps     = 4;
+    constexpr int kTokenMmas = kTileTokens / 8;
+    constexpr int kSliceK    = kWidth / kDownKSplits;  // 512
+    constexpr int kWarpK     = kSliceK / kWarps;       // 128
+    constexpr int kSteps     = kWarpK / 16;            // 8
+
+    __shared__ float red[kWarps][kTokenMmas][32][4];
+
+    const int row_base = static_cast<int>(blockIdx.x) * 16;
+    const int k_split  = static_cast<int>(blockIdx.y);
+    const int tok_base = static_cast<int>(blockIdx.z) * kTileTokens;
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int gid      = lane >> 2;  // 0..7
+    const int lid      = lane & 3;   // 0..3
+
+    const int row0   = row_base + gid;
+    const int row1   = row0 + 8;
+    const int k_base = k_split * kSliceK + warp * kWarpK;
+
+    const std::uint8_t* c0_ptr = codes + static_cast<std::int64_t>(row0) * kWidth + k_base;
+    const std::uint8_t* c1_ptr = codes + static_cast<std::int64_t>(row1) * kWidth + k_base;
+
+    // Preload all 128 FP8 bytes/row across the 4-lane group with 4 vectorized 16-byte loads.
+    const uint4 w0_a = *reinterpret_cast<const uint4*>(c0_ptr + lid * 16);
+    const uint4 w0_b = *reinterpret_cast<const uint4*>(c0_ptr + 64 + lid * 16);
+    const uint4 w1_a = *reinterpret_cast<const uint4*>(c1_ptr + lid * 16);
+    const uint4 w1_b = *reinterpret_cast<const uint4*>(c1_ptr + 64 + lid * 16);
+
+    float acc[kTokenMmas][4];
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) {
+        acc[tm][0] = 0.0f;
+        acc[tm][1] = 0.0f;
+        acc[tm][2] = 0.0f;
+        acc[tm][3] = 0.0f;
+    }
+
+#pragma unroll
+    for (int step = 0; step < kSteps; ++step) {
+        const int koff     = step * 16;
+        const int src_lane = (gid << 2) + (step & 3);
+        const uint4& w0v   = (step < 4) ? w0_a : w0_b;
+        const uint4& w1v   = (step < 4) ? w1_a : w1_b;
+        const std::uint32_t w0x = __shfl_sync(0xffffffffu, w0v.x, src_lane);
+        const std::uint32_t w0y = __shfl_sync(0xffffffffu, w0v.y, src_lane);
+        const std::uint32_t w0z = __shfl_sync(0xffffffffu, w0v.z, src_lane);
+        const std::uint32_t w0w = __shfl_sync(0xffffffffu, w0v.w, src_lane);
+        const std::uint32_t w1x = __shfl_sync(0xffffffffu, w1v.x, src_lane);
+        const std::uint32_t w1y = __shfl_sync(0xffffffffu, w1v.y, src_lane);
+        const std::uint32_t w1z = __shfl_sync(0xffffffffu, w1v.z, src_lane);
+        const std::uint32_t w1w = __shfl_sync(0xffffffffu, w1v.w, src_lane);
+        const std::uint32_t lo0 = (lid < 2) ? w0x : w0y;
+        const std::uint32_t hi0 = (lid < 2) ? w0z : w0w;
+        const std::uint32_t lo1 = (lid < 2) ? w1x : w1y;
+        const std::uint32_t hi1 = (lid < 2) ? w1z : w1w;
+        const std::uint16_t w0_lo =
+            (lid & 1) ? static_cast<std::uint16_t>(lo0 >> 16) : static_cast<std::uint16_t>(lo0 & 0xffffu);
+        const std::uint16_t w0_hi =
+            (lid & 1) ? static_cast<std::uint16_t>(hi0 >> 16) : static_cast<std::uint16_t>(hi0 & 0xffffu);
+        const std::uint16_t w1_lo =
+            (lid & 1) ? static_cast<std::uint16_t>(lo1 >> 16) : static_cast<std::uint16_t>(lo1 & 0xffffu);
+        const std::uint16_t w1_hi =
+            (lid & 1) ? static_cast<std::uint16_t>(hi1 >> 16) : static_cast<std::uint16_t>(hi1 & 0xffffu);
+        const std::uint32_t a0 = gr_e4m3x2_to_bf16x2(w0_lo);
+        const std::uint32_t a1 = gr_e4m3x2_to_bf16x2(w1_lo);
+        const std::uint32_t a2 = gr_e4m3x2_to_bf16x2(w0_hi);
+        const std::uint32_t a3 = gr_e4m3x2_to_bf16x2(w1_hi);
+
+        const int k_global = k_base + koff;
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            const int tok = tok_base + tm * 8 + gid;
+            std::uint32_t b0 = 0u, b1 = 0u;
+            if (tok < tokens) {
+                const __nv_bfloat16* xp = Xn + static_cast<std::int64_t>(tok) * kWidth + k_global;
+                b0 = *reinterpret_cast<const std::uint32_t*>(xp + 2 * lid);
+                b1 = *reinterpret_cast<const std::uint32_t*>(xp + 2 * lid + 8);
+            }
+            mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) {
+        red[warp][tm][lane][0] = acc[tm][0];
+        red[warp][tm][lane][1] = acc[tm][1];
+        red[warp][tm][lane][2] = acc[tm][2];
+        red[warp][tm][lane][3] = acc[tm][3];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float* dst_split = partials + static_cast<std::int64_t>(k_split) * tokens * kRLd;
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            float s0 = red[0][tm][lane][0] + red[1][tm][lane][0] + red[2][tm][lane][0] + red[3][tm][lane][0];
+            float s1 = red[0][tm][lane][1] + red[1][tm][lane][1] + red[2][tm][lane][1] + red[3][tm][lane][1];
+            float s2 = red[0][tm][lane][2] + red[1][tm][lane][2] + red[2][tm][lane][2] + red[3][tm][lane][2];
+            float s3 = red[0][tm][lane][3] + red[1][tm][lane][3] + red[2][tm][lane][3] + red[3][tm][lane][3];
+            const int tok0 = tok_base + tm * 8 + 2 * lid;
+            if (tok0 < tokens) {
+                dst_split[static_cast<std::int64_t>(tok0) * kRLd + row0] = s0;
+                dst_split[static_cast<std::int64_t>(tok0) * kRLd + row1] = s2;
+            }
+            if (tok0 + 1 < tokens) {
+                dst_split[static_cast<std::int64_t>(tok0 + 1) * kRLd + row0] = s1;
+                dst_split[static_cast<std::int64_t>(tok0 + 1) * kRLd + row1] = s3;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gr_down_ksplit_reduce_kernel(const float* __restrict__ partials, int tokens,
+                             const __nv_bfloat16* __restrict__ scales,
+                             __nv_bfloat16* __restrict__ r) {
+    const int tok = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(threadIdx.x);
+    float sum     = 0.0f;
+#pragma unroll
+    for (int ks = 0; ks < kDownKSplits; ++ks) {
+        sum += partials[(static_cast<std::int64_t>(ks) * tokens + tok) * kRLd + row];
+    }
+    const float v = sum * __bfloat162float(scales[row]);
+    r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
+}
+
+} // namespace
+
+void gr_down_ksplit_mma(const __nv_bfloat16* Xn, std::int32_t tokens,
+                        const std::uint8_t* down_codes, const __nv_bfloat16* down_scales,
+                        float* partials, __nv_bfloat16* r, cudaStream_t stream) {
+    if (tokens <= 0 || tokens > 128) {
+        throw std::invalid_argument("gr_down_ksplit_mma: tokens must be in [1, 128]");
+    }
+    if (tokens <= 32) {
+        gr_down_ksplit_mma_kernel<32><<<dim3(kDownRows / 16, kDownKSplits, 1), 128, 0, stream>>>(
+            Xn, int(tokens), down_codes, partials);
+    } else {
+        const unsigned z_tiles = static_cast<unsigned>((tokens + 63) / 64);
+        gr_down_ksplit_mma_kernel<64><<<dim3(kDownRows / 16, kDownKSplits, z_tiles), 128, 0,
+                                        stream>>>(Xn, int(tokens), down_codes, partials);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    gr_down_ksplit_reduce_kernel<<<dim3(unsigned(tokens)), kRLd, 0, stream>>>(
+        partials, int(tokens), down_scales, r);
     CUDA_CHECK(cudaGetLastError());
 }
 

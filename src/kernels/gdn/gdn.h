@@ -92,36 +92,50 @@ struct alignas(16) GdnStepControl {
     std::int32_t reserved;
 };
 
-// ---------------------------------------------------------------------------------------------
-// Verify records for all 36 layers, width capacity 16 (column index = layer * 16 + t):
-//   conv  BF16 [36][16][10240]   raw conv inputs x[t] (qkvz cols 0..10239)
-//   key   BF16 [36][16][16][128] raw (unnormalized) keys
-//   value BF16 [36][16][48][128]
-//   gate  FP32 [36][16][48][2]   {g, beta}
-struct GdnRecords {
-    __nv_bfloat16* conv  = nullptr;
-    __nv_bfloat16* key   = nullptr;
-    __nv_bfloat16* value = nullptr;
-    float* gate          = nullptr;
+// Per-slot deferred-fold state: when commit > 0, record bank `bank` (0 -> cols 0..7, 1 -> cols
+// 8..15) holds `commit` un-folded columns from the previous verify step. The next step's
+// gdn_conv/gdn_recurrent folds them in-register before processing its own tokens (zero extra HBM
+// reads of the 60 MiB/slot recurrent state) and writes its new records to `bank ^ 1`.
+struct alignas(8) GdnPendingFold {
+    std::int32_t commit;
+    std::int32_t bank;
 };
 
-std::size_t gdn_records_bytes();
-GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes);
+// ---------------------------------------------------------------------------------------------
+// Verify records for all 30 layers, width capacity 16 (two 8-column banks per (slot, layer)):
+//   conv    BF16 [slots][30][16][8192]   raw conv inputs x[t]
+//   key     BF16 [slots][30][16][16][128] raw (unnormalized) keys
+//   value   BF16 [slots][30][16][32][128]
+//   gate    FP32 [slots][30][16][32][2]  {g, beta}
+//   pending [slots]                      deferred-fold state {commit, bank}
+struct GdnRecords {
+    __nv_bfloat16* conv     = nullptr;
+    __nv_bfloat16* key      = nullptr;
+    __nv_bfloat16* value    = nullptr;
+    float* gate             = nullptr;
+    GdnPendingFold* pending = nullptr;
+    std::int32_t slots      = 1;
+};
+
+std::size_t gdn_records_bytes(std::int32_t slots = 1);
+GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t slots = 1);
 
 // ---------------------------------------------------------------------------------------------
 // Convolution. `qkvz` points at row 0 of the projection output (row stride 16384); only columns
 // 0..10239 are read. conv_out is BF16 [T][10240]. conv_w is F32 [10240][4].
 
-// T = 1, in place on the conv history of (control->source_slot, layer).
+// T = 1, in place on the conv history of (control[b].source_slot, layer) for b < batch.
+// When `records != nullptr`, folds any pending deferred conv columns before the T=1 step.
 void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* conv_out,
-                     cudaStream_t stream);
+                     cudaStream_t stream, std::int32_t batch = 1,
+                     const GdnRecords* records = nullptr);
 
-// T = 1..16 verify columns starting from (control->source_slot, layer); no state write. Writes
-// conv_out and the layer's conv record columns 0..T-1.
+// T = 1..16 verify columns per sequence starting from (control[b].source_slot, layer); no state write.
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
-                     std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream);
+                     std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream,
+                     std::int32_t batch = 1);
 
 // Prefill (eager), any T >= 1: reads history `state_in`, writes conv_out and the trailing
 // history to `state_out` (may alias state_in).
@@ -137,29 +151,34 @@ void gdn_gating(const float* ab, const float* A_log, const float* dt_bias, float
 // ---------------------------------------------------------------------------------------------
 // Recurrence. conv_out BF16 [T][10240] supplies q/k/v; g/beta FP32 [T][48]; core BF16 [T][6144].
 
-// T = 1, in place on (control->source_slot, layer).
+// T = 1, in place on (control[b].source_slot, layer) for b < batch.
+// When `records != nullptr`, folds any pending deferred recurrent columns in-register first.
 void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
-                          cudaStream_t stream);
+                          cudaStream_t stream, std::int32_t batch = 1,
+                          const GdnRecords* records = nullptr);
 
-// T = 1..16 verify columns from (control->source_slot, layer); no state write. Column t's output
-// is bit-identical to t+1 sequential gdn_recurrent_decode steps. Writes the layer's key/value/
-// gate records.
+// T = 1..16 verify columns per sequence from (control[b].source_slot, layer); folds any pending
+// deferred columns from the previous verify step in-register before running the new columns.
 void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
-                          std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream);
+                          std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
+                          std::int32_t batch = 1);
 
-// One launch for all 36 layers: replays record columns [0, commit) from the source slot into the
-// destination slot (recurrent state and conv history = tail3(old history ‖ conv record[0:commit])).
-// commit = 0 copies the source image. `width` is the record width of the step (1..16). `ctas` > 0
-// runs that many CTAs, each sweeping its share of the 13824 (head, layer, state tile) tiles, for a
-// background launch that leaves most SMs to concurrent work; 0 launches one CTA per tile. The
-// result does not depend on it.
+// One launch for layers [layer_begin, layer_end) (and all `batch` sequences): replays record
+// columns [0, commit[b]) from source_slot into destination_slot.
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
               std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0,
-              std::int32_t layer_begin = 0, std::int32_t layer_end = gdn_dims::kLayers);
+              std::int32_t layer_begin = 0, std::int32_t layer_end = gdn_dims::kLayers,
+              std::int32_t batch = 1);
+
+// Flushes any pending deferred fold on `slot` for layers [layer_begin, layer_end) into `pool` and
+// clears `records.pending[slot]` (no-op on GPU if `records.pending[slot].commit == 0`).
+void gdn_flush_pending(const GdnStatePool& pool, const GdnRecords& records, std::int32_t slot,
+                       cudaStream_t stream, std::int32_t layer_begin = 0,
+                       std::int32_t layer_end = gdn_dims::kLayers);
 
 // Swaps control->source_slot and control->destination_slot (single-thread kernel).
 void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);

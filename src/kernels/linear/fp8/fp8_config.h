@@ -118,7 +118,7 @@ template <int KWarps, int TileTokens, int MinBlocksPerSm,
 struct Fp8A16KSplitSchedule {
     static_assert(KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(TileTokens == 8 || TileTokens == 16 || TileTokens == 24 || TileTokens == 32 ||
-                  TileTokens == 40 || TileTokens == 48);
+                  TileTokens == 40 || TileTokens == 48 || TileTokens == 64);
     static_assert(MinBlocksPerSm > 0);
     static_assert(Stages >= 1);
 

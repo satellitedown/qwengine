@@ -122,7 +122,7 @@ void test_nvfp4_moe_decode_and_prefill() {
     exp.w2_scale        = static_cast<const uint8_t*>(d_w2_s.p);
     exp.w2_factor       = static_cast<const float*>(d_dfac.p);
 
-    constexpr int kMaxT = 35;
+    constexpr int kMaxT = 128;
     DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
     DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
     DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
@@ -288,7 +288,10 @@ void test_nvfp4_moe_decode_and_prefill() {
     run_case(1, true);
     run_case(4, true);
     run_case(8, true);
+    run_case(16, false);
     run_case(35, false);
+    run_case(64, false);
+    run_case(128, false);
 }
 
 void test_quantizers() {

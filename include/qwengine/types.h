@@ -21,10 +21,11 @@ namespace qwengine {
 using TokenId = std::int32_t;
 
 // QSA KV cache storage per token per layer: K8V8 (E4M3 K and V, 1032 B, default), K8V4 (E4M3 K,
-// 4-bit V, 804 B), BF16 (2048 B).
+// 4-bit V, 804 B), K4V4 (unrotated native Qwen4 NVFP4 K and V, 576 B), BF16 (2048 B).
 enum class KvCacheStorage : std::uint8_t {
     K8V8,
     K8V4,
+    K4V4,
     BF16,
 };
 
@@ -34,6 +35,8 @@ enum class KvCacheStorage : std::uint8_t {
         return "k8v8";
     case KvCacheStorage::K8V4:
         return "k8v4";
+    case KvCacheStorage::K4V4:
+        return "k4v4";
     case KvCacheStorage::BF16:
         return "bf16";
     }
@@ -86,7 +89,9 @@ struct EngineOptions {
     std::filesystem::path chat_template_path;
     int device                         = 0;
     std::uint32_t max_context          = 131072;
-    std::uint32_t max_pending_requests = 8;
+    std::uint32_t max_batch            = 8;     // concurrent active sequences (1..8)
+    std::uint32_t kv_pool_tokens       = 0;     // 0 = auto-size shared paged KV pool from free VRAM
+    std::uint32_t max_pending_requests = 32;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;
     KvCacheStorage kv_cache            = KvCacheStorage::K8V8;
@@ -95,7 +100,7 @@ struct EngineOptions {
     int read_threads         = 8;  // parallel safetensors loader threads
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
-    std::uint32_t snapshots  = 6;
+    std::uint32_t snapshots  = 48;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;

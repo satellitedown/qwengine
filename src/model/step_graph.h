@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace qwengine::model {
 
@@ -30,6 +31,17 @@ struct StepResult {
   [[nodiscard]] std::span<const int32_t> tokens() const { return {licensed, std::size_t(count)}; }
 };
 
+struct BatchStepInput {
+  int32_t slot = 0;
+  int32_t anchor = 0;
+  std::span<const int32_t> drafts;
+  bool mtp_drafts = false;
+};
+
+// Adaptive DFlash2 verify/draft width W(B) for continuous batching (overridable via
+// QWENGINE_BATCH_W=2..8 for tuning; B <= 1 always returns kStepMaxTokens).
+int32_t batch_verify_width(int32_t B);
+
 class StepRunner {
  public:
   StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_diagnostics = false,
@@ -40,62 +52,76 @@ class StepRunner {
   [[nodiscard]] bool mtp() const noexcept { return mtp_; }
   [[nodiscard]] bool dflash() const noexcept { return dflash_; }
 
-  // Sampling parameters for the request; resets the generated-token counts (penalties).
-  void set_sampling(const kernels::SamplingConfig& config);
+  // Sampling parameters for the request in `slot`; resets that slot's generated-token counts.
+  void set_sampling(const kernels::SamplingConfig& config, int32_t slot = 0);
 
-  // After a prefill: logits of the last prefilled row, sample the first generated token, and
-  // (MTP) bridge + draft. `length` = committed tokens (= prompt length).
-  StepResult first_token(int32_t length);
+  // After a prefill in `slot`: logits of the last prefilled row, sample the first generated token,
+  // and (MTP/DFlash2) draft. `length` = committed tokens (= prompt length).
+  StepResult first_token(int32_t length, int32_t slot = 0);
 
-  // One decode (k = 0) or verify step: tokens [anchor, drafts[0..k)] at positions
-  // rt.position() .. +k. Commits the licensed tokens into the runtime (position/history).
-  // `mtp_drafts`: the drafts are the first k MTP drafts of the previous result, in order; a
-  // sampling request then accepts them against the distributions they were drawn from
-  // (kernels::speculative_accept). The caller must choose them without looking at them:
-  // offering the previous MTP drafts only for some of their values would bias the output.
-  StepResult step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts = false);
+  // Single-sequence decode (k = 0) or verify step in `slot` (fast B=1 CUDA graph path).
+  StepResult step(int32_t anchor, std::span<const int32_t> drafts, bool mtp_drafts = false,
+                  int32_t slot = 0);
+
+  // Continuous-batching step for B in [1..max_batch] concurrent sequences with uniform width
+  // W in [1..kStepMaxTokens]. For B == 1 delegates to fast `step()`.
+  std::vector<StepResult> step_batch(std::span<const BatchStepInput> inputs, int32_t width,
+                                     bool draft);
+
+  // Pre-captures and uploads CUDA graphs for B=1..max_batch so first bursts have zero capture stall.
+  void warmup_graphs();
 
   // Drops captured graphs (e.g. after the KV/state buffers were reallocated).
   void reset_graphs();
 
-  // Pre-captures hot decode/verify CUDA graphs for both sampled and raw-greedy modes so the first
-  // requests never pay graph capture latency inside measured decode time.
-  void warmup_graphs();
-
  private:
-  void enqueue_step(int32_t T, cudaStream_t s, bool draft);
-  void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
+  void enqueue_step(int32_t T, cudaStream_t s, bool draft, bool raw_greedy);
+  void enqueue_step_batch(int32_t B, int32_t W, cudaStream_t s, bool draft);
+  void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done,
+                   bool raw_greedy);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
   void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,
-                         const float* src_hidden, float* dst_hidden, cudaStream_t s);
-  StepResult finish(double seconds, bool draft);
+                         const float* src_hidden, float* dst_hidden, cudaStream_t s,
+                         bool raw_greedy);
+  StepResult finish(double seconds, bool draft, int32_t slot);
 
   ModelRuntime& rt_;
   bool use_graphs_;
   bool mtp_;
   bool dflash_;
   bool logit_diagnostics_;
-  bool raw_greedy_ = true;
+  int32_t max_batch_ = 1;
   int32_t bg_fold_ctas_ = 128;
   DeviceBuffer dev_;
-  MappedHostBuffer host_;  // StepInDev, then StepOutDev
+  MappedHostBuffer host_;  // StepInDev, StepOutDev, BatchStepInDev, BatchStepOutDev
   StepInDev* in_dev_ = nullptr;
   StepOutDev* out_dev_ = nullptr;
+  BatchStepInDev* bin_dev_ = nullptr;
+  BatchStepOutDev* bout_dev_ = nullptr;
   StepScratch* scratch_ = nullptr;
   StepDraftDists* dists_ = nullptr;
-  kernels::SamplingConfig* config_dev_ = nullptr;
-  int32_t* token_counts_ = nullptr;
+  kernels::DraftDistribution* slot_dists_ = nullptr;    // [max_batch * 8]
+  kernels::DraftDistribution* active_dists_ = nullptr;  // [max_batch * 8]
+  int32_t* token_counts_ = nullptr;                     // [max_batch][kVocab]
   float* x_ar_ = nullptr;
   StepInDev* in_host_ = nullptr;
   StepOutDev* out_host_ = nullptr;
-  const StepInDev* in_mapped_ = nullptr;  // device aliases of in_host_ / out_host_
+  BatchStepInDev* bin_host_ = nullptr;
+  BatchStepOutDev* bout_host_ = nullptr;
+  const StepInDev* in_mapped_ = nullptr;
   StepOutDev* out_mapped_ = nullptr;
-  std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
-  int32_t last_mtp_count_ = 0;
-  // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never
-  // forces graph invalidation or re-capture.
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
+  const BatchStepInDev* bin_mapped_ = nullptr;
+  BatchStepOutDev* bout_mapped_ = nullptr;
+  std::array<kernels::SamplingConfig, kMaxBatch> slot_configs_{};
+  std::array<bool, kMaxBatch> slot_raw_greedy_{};
+  std::array<std::array<int32_t, kStepMaxTokens>, kMaxBatch> last_mtp_{};
+  std::array<int32_t, kMaxBatch> last_mtp_count_{};
+  std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1> graphs_greedy_{};
+  std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1> graphs_sampled_{};
+  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kMaxBatch + 1>,
+             kStepMaxTokens + 1>
+      graphs_batch_{};
 };
 
 }  // namespace qwengine::model

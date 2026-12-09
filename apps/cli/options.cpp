@@ -56,6 +56,7 @@ std::string usage_text(const char* argv0) {
 
 Options parse_options(int argc, char** argv) {
     Options options;
+    options.engine.max_batch = 1;  // single-shot CLI defaults to 1 slot unless --max-batch is passed
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         const serve::RequireValue value = [&](const char* flag) -> const char* {

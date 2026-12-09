@@ -72,51 +72,43 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                              std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
-                             cudaStream_t stream);
+                             cudaStream_t stream, std::int32_t batch = 1,
+                             const std::int32_t* slots_dev = nullptr);
 
-// Builds block embeddings BF16 [B][2048]: row 0 = embed[*anchor_dev], rows 1..B-1 = embed[mask_id],
-// and computes layer-0 plain RMSNorm into `norm0_out` BF16 [B][2048].
-// Also computes `*frontier_out = (pos0_dev ? *pos0_dev : 0) + (add_count_dev ? *add_count_dev : 0)`
-// when `frontier_out != nullptr`.
+// Builds block embeddings BF16 [batch * B][2048] and layer-0 plain RMSNorm.
 void dflash_embed_block(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
                         std::int32_t mask_token_id, const __nv_bfloat16* ln0_w, std::int32_t B,
                         float eps, __nv_bfloat16* x_out, __nv_bfloat16* norm0_out,
                         const std::int32_t* pos0_dev, const std::int32_t* add_count_dev,
-                        std::int32_t* frontier_out, cudaStream_t stream);
+                        std::int32_t* frontier_out, cudaStream_t stream, std::int32_t batch = 1);
 
-// Side-0 dynamic grouped 2-tap convolution (group size 16, B <= 8):
-//   x: BF16 [B][2048], proj_out: BF16 [B][512] ([side=2][tap=2][G=128]),
-//   base_kernel: BF16 [2][2][2048], y_out: BF16 [B][2048].
+// Side-0 dynamic grouped 2-tap convolution (group size 16, B <= 8 per sequence).
 void dflash_conv_prepare(const __nv_bfloat16* x, const __nv_bfloat16* proj_out,
                          const __nv_bfloat16* base_kernel, std::int32_t B, __nv_bfloat16* y_out,
-                         cudaStream_t stream);
+                         cudaStream_t stream, std::int32_t batch = 1);
 
-// Fused side-1 dynamic grouped 2-tap convolution + residual add + plain RMSNorm:
-//   res_new[t] = bf16(conv_side1(sub_out)[t]) + residual_inout[t]
-//   residual_inout[t] = res_new[t]
-//   if (t >= norm_start_row) norm_out[t - norm_start_row] = plain_rmsnorm(res_new[t], norm_w, eps).
+// Fused side-1 dynamic grouped 2-tap convolution + residual add + plain RMSNorm.
 void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfloat16* proj_out,
                                     const __nv_bfloat16* base_kernel,
                                     __nv_bfloat16* residual_inout, const __nv_bfloat16* norm_w,
                                     std::int32_t B, std::int32_t norm_start_row, float eps,
-                                    __nv_bfloat16* norm_out, cudaStream_t stream);
+                                    __nv_bfloat16* norm_out, cudaStream_t stream,
+                                    std::int32_t batch = 1);
 
-// Block Q/K per-head plain RMSNorm + NeoX 1D RoPE (theta=1e7) at positions `*frontier_dev + t`
-// and V split from fused `qkv` BF16 [B][2560] -> q [B][16][128], k [B][2][128], v [B][2][128].
+// Block Q/K per-head plain RMSNorm + NeoX 1D RoPE (theta=1e7) at positions `frontier_dev[b] + t`.
 void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                          std::int32_t B, float eps, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* v_out, cudaStream_t stream);
+                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t batch = 1);
 
-// Split-K causal sliding-window GQA attention for B=8 block queries against context KV ring
-// `[max(0, p_q - (S - 1)), F)` plus block KV `[F, p_q]` (causal when `is_causal == true`,
-// bidirectional within block when `is_causal == false`).
+// Split-K causal sliding-window GQA attention for `batch` sequences of B=8 block queries.
 void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                           const __nv_bfloat16* v_block, const __nv_bfloat16* k_ring,
                           const __nv_bfloat16* v_ring, const std::int32_t* frontier_dev,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
-                          cudaStream_t stream);
+                          cudaStream_t stream, std::int32_t batch = 1,
+                          const std::int32_t* slots_dev = nullptr);
 
 // Scores up to kDflashMaxSupplement (512) out-of-draft-vocab token rows from full FP8 lm_head
 // against BF16 x [rows][2048] -> FP32 supp_logits [rows][kDflashMaxSupplement].
@@ -152,6 +144,44 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream);
+                              cudaStream_t stream, std::int32_t batch = 1,
+                              std::int32_t out_stride = 0);
+
+// Quantizes `rows` selected rows of FP8 lm_head [vocab][2048] into NVFP4 E2M1 (group size 16)
+// for a 2x-larger L2-resident draft head (e.g. 65536 rows = 72 MiB < 96 MiB L2).
+void dflash_quantize_draft_head_nvfp4(const std::uint8_t* lm_codes, const __nv_bfloat16* lm_scales,
+                                      const std::int32_t* vocab, std::int32_t rows,
+                                      std::uint8_t* dst_codes, std::uint8_t* dst_scales,
+                                      float* dst_row_scales, cudaStream_t stream);
+
+// L2-resident NVFP4 draft head GEMM: x BF16 [rows][2048] x W_nvfp4 [N][2048]^T -> logits FP32 [rows][N].
+// Supports 1 <= rows <= 8, N multiple of 16.
+void dflash_draft_head_nvfp4(const __nv_bfloat16* x, std::int32_t rows,
+                             const std::uint8_t* codes, const std::uint8_t* scales,
+                             const float* row_scales, std::int32_t N, float* logits,
+                             cudaStream_t stream);
+
+// Quantizes BF16 matrix [N][K] to NVFP4 E2M1 (group size 16). If `interleave_halves == true`,
+// row 2*j comes from src row j and row 2*j+1 comes from src row N/2 + j (interleaved gate|up).
+void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t N, std::int32_t K,
+                                   bool interleave_halves, std::uint8_t* dst_codes,
+                                   std::uint8_t* dst_scales, float* dst_row_scales,
+                                   cudaStream_t stream);
+
+// DFlash2 NVFP4 MLP gate|up (interleaved [12288][2048]) + fused SwiGLU -> BF16 [B][6144].
+void dflash_mlp_gate_up_nvfp4_swiglu(const __nv_bfloat16* x, std::int32_t B,
+                                     const std::uint8_t* codes, const std::uint8_t* scales,
+                                     const float* row_scales, __nv_bfloat16* out,
+                                     cudaStream_t stream);
+
+// DFlash2 NVFP4 MLP down_proj ([2048][6144]) -> BF16 [B][2048].
+void dflash_mlp_down_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
+                           const std::uint8_t* scales, const float* row_scales,
+                           __nv_bfloat16* out, cudaStream_t stream);
+
+// Generic DFlash2 NVFP4 linear (K=2048, N multiple of 16, 1 <= B <= 8) -> BF16 [B][N].
+void dflash_linear_k2048_nvfp4(const __nv_bfloat16* x, std::int32_t B, const std::uint8_t* codes,
+                               const std::uint8_t* scales, const float* row_scales, std::int32_t N,
+                               __nv_bfloat16* out, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

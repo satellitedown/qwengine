@@ -72,31 +72,41 @@ __global__ void gdn_swap_slots_kernel(GdnStepControl* control) {
 void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
-                          cudaStream_t stream) {
-    const StagedParams p =
+                          cudaStream_t stream, std::int32_t batch, const GdnRecords* records) {
+    require(batch >= 1, "gdn_recurrent_decode", "batch must be positive");
+    StagedParams p =
         source_params(conv_out, g, beta, pool, layer, control, core, 1, "gdn_recurrent_decode");
-    const dim3 grid(gdn::kValueHeadCount, 1, gdn::kStateTiles);
+    if (records != nullptr) {
+        p.key_record   = records->key;
+        p.value_record = records->value;
+        p.gate_record  = reinterpret_cast<uint2*>(records->gate);
+        p.pending      = records->pending;
+    }
+    const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(batch), gdn::kStateTiles);
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Decode>, grid, kBlock, 0, stream, p));
 }
 
 void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
-                          std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream) {
+                          std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
+                          std::int32_t batch) {
     constexpr const char* kOp = "gdn_recurrent_record";
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    require(batch >= 1 && batch <= records.slots, kOp, "batch out of range");
     require_records(records, kOp);
     StagedParams p = source_params(conv_out, g, beta, pool, layer, control, core, tokens, kOp);
     p.key_record   = records.key;
     p.value_record = records.value;
     p.gate_record  = reinterpret_cast<uint2*>(records.gate);
-    const dim3 grid(gdn::kValueHeadCount, 1, gdn::kStateTiles);
+    p.pending      = records.pending;
+    const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(batch), gdn::kStateTiles);
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Record>, grid, kBlock, 0, stream, p));
 }
 
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
               std::int32_t width, cudaStream_t stream, std::int32_t ctas,
-              std::int32_t layer_begin, std::int32_t layer_end) {
+              std::int32_t layer_begin, std::int32_t layer_end, std::int32_t batch) {
     constexpr const char* kOp = "gdn_fold";
     require_pool(pool, 0, control, kOp);
     require(aligned(pool.conv, 16), kOp, "invalid conv state pool");
@@ -105,12 +115,14 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
     require(ctas >= 0, kOp, "ctas must be non-negative");
     require(layer_begin >= 0 && layer_begin <= layer_end && layer_end <= gdn_dims::kLayers, kOp,
             "invalid layer range");
+    require(batch >= 1 && batch <= records.slots, kOp, "batch out of range");
     if (layer_begin == layer_end) return;
     StagedParams p{};
     p.key_record   = records.key;
     p.value_record = records.value;
     p.gate_record  = reinterpret_cast<uint2*>(records.gate);
     p.conv_record  = records.conv;
+    p.pending      = records.pending;
     p.recurrent    = pool.recurrent;
     p.conv_state   = pool.conv;
     p.control      = control;
@@ -118,8 +130,33 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
     p.layer_end    = layer_end;
     p.width        = width;
     const int n_layers = layer_end - layer_begin;
-    const dim3 grid = ctas > 0 ? dim3(ctas) : dim3(gdn::kValueHeadCount, 1, n_layers * gdn::kStateTiles);
+    const dim3 grid    = ctas > 0
+                             ? dim3(static_cast<unsigned>(ctas), static_cast<unsigned>(batch), 1)
+                             : dim3(gdn::kValueHeadCount, static_cast<unsigned>(batch),
+                                    static_cast<unsigned>(n_layers * gdn::kStateTiles));
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Fold>, grid, kBlock, 0, stream, p));
+}
+
+void gdn_flush_pending(const GdnStatePool& pool, const GdnRecords& records, std::int32_t slot,
+                       cudaStream_t stream, std::int32_t layer_begin, std::int32_t layer_end) {
+    if (records.pending == nullptr || slot < 0 || slot >= records.slots) return;
+    if (layer_begin >= layer_end) return;
+    StagedParams p{};
+    p.key_record   = records.key;
+    p.value_record = records.value;
+    p.gate_record  = reinterpret_cast<uint2*>(records.gate);
+    p.conv_record  = records.conv;
+    p.pending      = records.pending;
+    p.recurrent    = pool.recurrent;
+    p.conv_state   = pool.conv;
+    p.layer        = layer_begin;
+    p.layer_end    = layer_end;
+    const int n_layers = layer_end - layer_begin;
+    const dim3 grid(gdn::kValueHeadCount, 1u, static_cast<unsigned>(n_layers * gdn::kStateTiles));
+    gdn::gdn_flush_pending_kernel<<<grid, kBlock, 0, stream>>>(p, slot);
+    CUDA_CHECK(cudaGetLastError());
+    gdn::gdn_clear_pending_slot_kernel<<<1, 1, 0, stream>>>(records.pending, slot);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream) {

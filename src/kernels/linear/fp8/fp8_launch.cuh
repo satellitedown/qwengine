@@ -147,10 +147,15 @@ void launch_fp8_a16_any(const Fp8Call& call) {
     launch_fp8_a16_gemm<Geometry, Kind, Large>(call);
 }
 
-// launch_fp8_a16_any for narrow-N shapes: 32 x 32 tiles up to T = 256, 64 x 128 above.
+// launch_fp8_a16_any for narrow-N shapes (N <= 2048): chunked high-CTA K-split/SIMT up to T <= 32
+// (and T <= 64 when N <= 512 where Tile32K128 yields <= 32 CTAs), then Tile32K128 at T <= 64.
 template <class Geometry, LinearEpilogue Kind, Fp8LaunchFn Small>
 void launch_fp8_a16_narrow(const Fp8Call& call) {
-    if (call.tokens > kFp8A16MaxVerifyTokens && call.tokens <= 64) {
+    constexpr std::int32_t kChunkMax = (Geometry::kOutputRows <= 512) ? 64 : 32;
+    if (call.tokens <= kChunkMax) {
+        return Small(call);
+    }
+    if (call.tokens <= 64) {
         return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile32K128>(call);
     }
     launch_fp8_a16_any<Geometry, Kind, Small, Fp8A16GemmTile32, Fp8A16GemmTile128, 256>(call);

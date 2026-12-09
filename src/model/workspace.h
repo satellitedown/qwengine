@@ -19,6 +19,7 @@ struct WorkspaceOptions {
   int32_t max_tokens = 4096;   // prefill chunk (>= 16)
   int32_t logit_rows = 16;     // rows of the FP32 logits buffer (>= 16)
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
+  int32_t max_batch = 1;       // max concurrent active sequences (1..8)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
   bool has_loop = false;       // allocate recurrent-depth loop buffers
@@ -118,7 +119,8 @@ struct Workspace {
   __nv_bfloat16* loop_delta = nullptr;  // BF16 [T][8192]
 
   // Kernel scratch.
-  void* linear_ws = nullptr;   std::size_t linear_ws_bytes = 0;
+  void* linear_ws = nullptr;     std::size_t linear_ws_bytes = 0;
+  void* aux_linear_ws = nullptr; std::size_t aux_linear_ws_bytes = 0;
   void* gdn_ws = nullptr;      std::size_t gdn_ws_bytes = 0;
   void* ple_ws = nullptr;      std::size_t ple_ws_bytes = 0;
   void* score_ws = nullptr;    std::size_t score_ws_bytes = 0;

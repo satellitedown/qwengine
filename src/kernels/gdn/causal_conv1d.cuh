@@ -40,81 +40,167 @@ __device__ __forceinline__ std::int64_t conv_history_offset(std::int32_t slot, s
            static_cast<std::int64_t>(gdn_dims::kConvLayerElems);
 }
 
-__device__ __forceinline__ __nv_bfloat16 ld_bf16_cg(const __nv_bfloat16* p) {
-    unsigned short v;
-    asm volatile("ld.global.cg.u16 %0, [%1];\n" : "=h"(v) : "l"(p));
-    return __ushort_as_bfloat16(v);
+__device__ __forceinline__ __nv_bfloat162 ld_bf162_cg(const __nv_bfloat16* p) {
+    unsigned int v;
+    asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    return *reinterpret_cast<const __nv_bfloat162*>(&v);
 }
 
-// T = 1 decode, in place on the selected slot's history. Programmatic dependent (pdl.cuh): weights
-// and conv history (untouched by gdn.qkvz) load before pdl_wait(); qkvz loads after it.
+__device__ __forceinline__ __nv_bfloat162 conv4_silu_pair(float4 w0, float4 w1,
+                                                          __nv_bfloat162 x0, __nv_bfloat162 x1,
+                                                          __nv_bfloat162 x2, __nv_bfloat162 x3) {
+    const float2 f0 = __bfloat1622float2(x0);
+    const float2 f1 = __bfloat1622float2(x1);
+    const float2 f2 = __bfloat1622float2(x2);
+    const float2 f3 = __bfloat1622float2(x3);
+    float a0        = w0.x * f0.x;
+    a0              = fmaf(w0.y, f1.x, a0);
+    a0              = fmaf(w0.z, f2.x, a0);
+    a0              = fmaf(w0.w, f3.x, a0);
+    float a1        = w1.x * f0.y;
+    a1              = fmaf(w1.y, f1.y, a1);
+    a1              = fmaf(w1.z, f2.y, a1);
+    a1              = fmaf(w1.w, f3.y, a1);
+    return __floats2bfloat162_rn(silu(a0), silu(a1));
+}
+
+inline constexpr std::int32_t kConvBankStride = gdn_dims::kMaxRecordWidth / 2;  // 8
+
+__device__ __forceinline__ std::int64_t conv_record_col(std::int32_t slot, std::int32_t layer,
+                                                        std::int32_t bank, std::int32_t token) {
+    return (static_cast<std::int64_t>(slot) * gdn_dims::kLayers + layer) *
+               gdn_dims::kMaxRecordWidth +
+           bank * kConvBankStride + token;
+}
+
+__device__ __forceinline__ void apply_pending_conv_fold2(
+    __nv_bfloat162& s0, __nv_bfloat162& s1, __nv_bfloat162& s2,
+    const __nv_bfloat16* __restrict__ conv_record, std::int32_t slot, std::int32_t layer,
+    std::int64_t c2, const GdnPendingFold& pf) {
+    const __nv_bfloat16* rec =
+        conv_record + conv_record_col(slot, layer, pf.bank, 0) * kConvC + c2;
+    const auto tap = [&](std::int32_t t) {
+        return ld_bf162_cg(rec + static_cast<std::int64_t>(t) * kConvC);
+    };
+    if (pf.commit == 1) {
+        s0 = s1;
+        s1 = s2;
+        s2 = tap(0);
+    } else if (pf.commit == 2) {
+        s0 = s2;
+        s1 = tap(0);
+        s2 = tap(1);
+    } else {
+        s0 = tap(pf.commit - 3);
+        s1 = tap(pf.commit - 2);
+        s2 = tap(pf.commit - 1);
+    }
+}
+
+// T = 1 decode, in place on the selected slot's history. Vectorized 2 channels/thread (128B/warp)
+// and folds any pending deferred verify columns in-register before pdl_wait().
 __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
                                    __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
                                    const GdnStepControl* __restrict__ control,
+                                   const __nv_bfloat16* __restrict__ conv_record,
+                                   const GdnPendingFold* __restrict__ pending,
                                    __nv_bfloat16* __restrict__ out) {
     pdl_trigger();
-    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    if (c >= kConvC) { return; }
-    const float4 w          = conv_weight(weight, c);
-    __nv_bfloat16* history  = conv_states + conv_history_offset(pdl_load_settled(&control->source_slot), layer);
-    const __nv_bfloat16 s0  = ld_bf16_cg(history + c);
-    const __nv_bfloat16 s1  = ld_bf16_cg(history + kConvC + c);
-    const __nv_bfloat16 s2  = ld_bf16_cg(history + 2 * kConvC + c);
+    const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t c2 = 2 * p;
+    if (c2 >= kConvC) { return; }
+    const int b            = static_cast<int>(blockIdx.y);
+    const std::int32_t sl  = pdl_load_settled(&control[b].source_slot);
+    const float4 w0        = conv_weight(weight, c2);
+    const float4 w1        = conv_weight(weight, c2 + 1);
+    __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
+    __nv_bfloat162 s0      = ld_bf162_cg(history + c2);
+    __nv_bfloat162 s1      = ld_bf162_cg(history + kConvC + c2);
+    __nv_bfloat162 s2      = ld_bf162_cg(history + 2 * kConvC + c2);
+    if (pending != nullptr && conv_record != nullptr) {
+        const GdnPendingFold pf{pdl_load_settled(&pending[sl].commit),
+                                pdl_load_settled(&pending[sl].bank)};
+        if (pf.commit > 0) {
+            apply_pending_conv_fold2(s0, s1, s2, conv_record, sl, layer, c2, pf);
+        }
+    }
     pdl_wait();
-    const __nv_bfloat16 x0  = pdl_coherent(x)[c];
-    out[c]                  = __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
-    history[c]              = s1;
-    history[kConvC + c]     = s2;
-    history[2 * kConvC + c] = x0;
+    const __nv_bfloat162 x0 =
+        load_vec<__nv_bfloat162>(pdl_coherent(x) + static_cast<std::int64_t>(b) * kXLd + c2);
+    store_vec(out + static_cast<std::int64_t>(b) * kConvC + c2,
+              conv4_silu_pair(w0, w1, s0, s1, s2, x0));
+    store_vec(history + c2, s1);
+    store_vec(history + kConvC + c2, s2);
+    store_vec(history + 2 * kConvC + c2, x0);
 }
 
-// T <= 16 verify columns from the selected slot's history; no state write. Zero-smem, zero-barrier
-// 1-thread-per-channel form: loads conv weight and 3 history taps once before pdl_wait(), then
-// streams T tokens through registers (4x less weight traffic, 2.5x fewer x loads vs 2D CTA).
+// T <= 16 verify columns per sequence from the selected slot's history. Vectorized 2 channels/
+// thread (128B/warp); folds any pending deferred columns from the previous verify step in-register
+// before pdl_wait() and writes the new columns into the opposite record bank (zero inter-CTA race).
 template <int ExactT = 0>
 __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
                                    const float* __restrict__ weight,
-                                   const __nv_bfloat16* __restrict__ conv_states,
-                                   std::int32_t layer, const GdnStepControl* __restrict__ control,
+                                   __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
+                                   const GdnStepControl* __restrict__ control,
                                    __nv_bfloat16* __restrict__ conv_record,
+                                   const GdnPendingFold* __restrict__ pending,
                                    __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
     pdl_trigger();
-    const std::int64_t c = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
-    if (c >= kConvC) { return; }
-    const float4 w            = conv_weight(weight, c);
-    const __nv_bfloat16* init = conv_states +
-                                conv_history_offset(pdl_load_settled(&control->source_slot), layer);
-    __nv_bfloat16 s0 = ld_bf16_cg(init + c);
-    __nv_bfloat16 s1 = ld_bf16_cg(init + kConvC + c);
-    __nv_bfloat16 s2 = ld_bf16_cg(init + 2 * kConvC + c);
+    const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
+    const std::int64_t c2 = 2 * p;
+    if (c2 >= kConvC) { return; }
+    const int b            = static_cast<int>(blockIdx.y);
+    const std::int32_t sl  = pdl_load_settled(&control[b].source_slot);
+    const float4 w0        = conv_weight(weight, c2);
+    const float4 w1        = conv_weight(weight, c2 + 1);
+    __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
+    __nv_bfloat162 s0      = ld_bf162_cg(history + c2);
+    __nv_bfloat162 s1      = ld_bf162_cg(history + kConvC + c2);
+    __nv_bfloat162 s2      = ld_bf162_cg(history + 2 * kConvC + c2);
+    std::int32_t write_bank = 0;
+    if (pending != nullptr) {
+        const GdnPendingFold pf{pdl_load_settled(&pending[sl].commit),
+                                pdl_load_settled(&pending[sl].bank)};
+        if (pf.commit > 0) {
+            apply_pending_conv_fold2(s0, s1, s2, conv_record, sl, layer, c2, pf);
+            store_vec(history + c2, s0);
+            store_vec(history + kConvC + c2, s1);
+            store_vec(history + 2 * kConvC + c2, s2);
+            write_bank = pf.bank ^ 1;
+        }
+    }
     pdl_wait();
-    const __nv_bfloat16* xs = pdl_coherent(x);
+    const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(b * tokens) * kXLd + c2;
+    __nv_bfloat16* out_b    = out + static_cast<std::int64_t>(b * tokens) * kConvC + c2;
     __nv_bfloat16* rec_base =
-        conv_record + static_cast<std::int64_t>(layer) * gdn_dims::kMaxRecordWidth * kConvC + c;
+        conv_record + conv_record_col(sl, layer, write_bank, 0) * kConvC + c2;
     if constexpr (ExactT > 0) {
-        __nv_bfloat16 xv[ExactT];
-#pragma unroll
-        for (int t = 0; t < ExactT; ++t) { xv[t] = xs[static_cast<std::int64_t>(t) * kXLd + c]; }
+        __nv_bfloat162 xv[ExactT];
 #pragma unroll
         for (int t = 0; t < ExactT; ++t) {
-            const __nv_bfloat16 x3 = xv[t];
-            out[static_cast<std::int64_t>(t) * kConvC + c] =
-                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
-            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
-            s0                                              = s1;
-            s1                                              = s2;
-            s2                                              = x3;
+            xv[t] = load_vec<__nv_bfloat162>(xs + static_cast<std::int64_t>(t) * kXLd);
+        }
+#pragma unroll
+        for (int t = 0; t < ExactT; ++t) {
+            const __nv_bfloat162 x3 = xv[t];
+            store_vec(out_b + static_cast<std::int64_t>(t) * kConvC,
+                      conv4_silu_pair(w0, w1, s0, s1, s2, x3));
+            store_vec(rec_base + static_cast<std::int64_t>(t) * kConvC, x3);
+            s0 = s1;
+            s1 = s2;
+            s2 = x3;
         }
     } else {
         for (std::int32_t t = 0; t < tokens; ++t) {
-            const __nv_bfloat16 x3 = xs[static_cast<std::int64_t>(t) * kXLd + c];
-            out[static_cast<std::int64_t>(t) * kConvC + c] =
-                __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x3));
-            rec_base[static_cast<std::int64_t>(t) * kConvC] = x3;
-            s0                                              = s1;
-            s1                                              = s2;
-            s2                                              = x3;
+            const __nv_bfloat162 x3 =
+                load_vec<__nv_bfloat162>(xs + static_cast<std::int64_t>(t) * kXLd);
+            store_vec(out_b + static_cast<std::int64_t>(t) * kConvC,
+                      conv4_silu_pair(w0, w1, s0, s1, s2, x3));
+            store_vec(rec_base + static_cast<std::int64_t>(t) * kConvC, x3);
+            s0 = s1;
+            s1 = s2;
+            s2 = x3;
         }
     }
 }

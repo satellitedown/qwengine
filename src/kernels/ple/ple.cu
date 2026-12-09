@@ -116,6 +116,62 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel
         *reinterpret_cast<const uint4*>(out);
 }
 
+// Batched VRAM PLE gather: grid = B * W, token t = b * W + j reads history_dev[2*b + 0..1].
+__launch_bounds__(kDequantThreads) __global__
+    void ple_gather_dequant_batched_fp8_kernel(PleDeviceTable table,
+                                               const std::int32_t* __restrict__ tokens,
+                                               const std::int32_t* __restrict__ history_dev,
+                                               std::int32_t width,
+                                               __nv_bfloat16* __restrict__ E) {
+    pdl_wait();
+    pdl_trigger();
+    tokens      = pdl_coherent(tokens);
+    history_dev = pdl_coherent(history_dev);
+
+    const int t   = static_cast<int>(blockIdx.x);
+    const int b   = t / width;
+    const int j   = t - b * width;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int h   = tid >> 4;
+    const int c   = tid & 15;
+
+    const std::int32_t prev1 = history_dev[2 * b + 0];
+    const std::int32_t prev2 = history_dev[2 * b + 1];
+    const std::int32_t x0    = tokens[t];
+    const std::int32_t p1    = (j == 0) ? prev1 : tokens[t - 1];
+    const std::int32_t p2    = (j == 0) ? prev2 : ((j == 1) ? prev1 : tokens[t - 2]);
+    const std::int32_t h1    = p1;
+    const std::int32_t h2    = (p1 == table.eos) ? table.eos : p2;
+
+    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
+                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
+    const std::int64_t mixed =
+        (h < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
+    const std::uint64_t row =
+        static_cast<std::uint64_t>(mixed % table.head_sizes[h] + table.head_offsets[h]);
+
+    const std::uint8_t* src =
+        table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + c * 8;
+    const uint2 q = __ldg(reinterpret_cast<const uint2*>(src));
+
+    const float scale            = table.weight_scale;
+    const std::uint32_t words[2] = {q.x, q.y};
+    __align__(16) __nv_bfloat16 out[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        __nv_fp8x2_e4m3 lo, hi;
+        lo.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] & 0xffffu);
+        hi.__x          = static_cast<__nv_fp8x2_storage_t>(words[i] >> 16);
+        const float2 a  = static_cast<float2>(lo);
+        const float2 b2 = static_cast<float2>(hi);
+        out[4 * i + 0]  = __float2bfloat16_rn(a.x * scale);
+        out[4 * i + 1]  = __float2bfloat16_rn(a.y * scale);
+        out[4 * i + 2]  = __float2bfloat16_rn(b2.x * scale);
+        out[4 * i + 3]  = __float2bfloat16_rn(b2.y * scale);
+    }
+    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
+        *reinterpret_cast<const uint4*>(out);
+}
 // ---------------------------------------------------------------- ple_mix
 
 inline constexpr int kMixThreads   = 256;
@@ -268,6 +324,96 @@ __launch_bounds__(kConvThreads) __global__
     }
 }
 
+__launch_bounds__(kConvThreads) __global__
+    void ple_conv_batched_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
+                                 const __nv_bfloat16* conv_state_pool,
+                                 const std::int32_t* slots_dev, const __nv_bfloat16* c_record,
+                                 const float* gate_sig, std::int32_t batch, std::int32_t width) {
+    pdl_wait();
+    pdl_trigger();
+    V        = pdl_coherent(V);
+    c_record = pdl_coherent(c_record);
+    gate_sig = pdl_coherent(gate_sig);
+    const std::int32_t T   = batch * width;
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(T) * kChunksPerToken) { return; }
+    const int t     = static_cast<int>(idx / kChunksPerToken);
+    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(t) * kChunksPerToken);
+    const int b     = t / width;
+    const int j     = t - b * width;
+    const int slot  = slots_dev[b];
+    const int ch0   = chunk * 8;
+    const int s     = ch0 / kHidden;
+    const int d0    = ch0 - s * kHidden;
+
+    const float sig = gate_sig[t * dims::kStreams + s];
+    float v[8];
+    bf16x8_to_float(*reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(t) * kHidden + d0),
+                    v);
+
+    const __nv_bfloat16* conv_state =
+        conv_state_pool + static_cast<std::int64_t>(slot) * kPleConvState * kStreamHidden;
+    const __nv_bfloat16* c_rec_b = c_record + static_cast<std::int64_t>(b * width) * kStreamHidden;
+
+    float taps[dims::kPleConvTaps][8];
+#pragma unroll
+    for (int tap = 0; tap < dims::kPleConvTaps; ++tap) {
+        const int p              = j - kPleConvState + tap * dims::kPleConvDilation;
+        const __nv_bfloat16* src = p >= 0
+                                       ? c_rec_b + static_cast<std::int64_t>(p) * kStreamHidden
+                                       : conv_state + (kPleConvState + p) * kStreamHidden;
+        bf16x8_to_float(*reinterpret_cast<const uint4*>(src + ch0), taps[tap]);
+    }
+
+    float* x         = X + static_cast<std::int64_t>(t) * kStreamHidden + ch0;
+    const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float4 wt = wv[e];
+        float acc       = 0.0f;
+        acc             = fmaf(wt.x, taps[0][e], acc);
+        acc             = fmaf(wt.y, taps[1][e], acc);
+        acc             = fmaf(wt.z, taps[2][e], acc);
+        acc             = fmaf(wt.w, taps[3][e], acc);
+        const float gv  = round_bf16(sig * v[e]);
+        const float act = acc / (1.0f + expf(-acc));
+        x[e] += gv + act;
+    }
+}
+
+__global__ void ple_fold_batched_kernel(__nv_bfloat16* conv_state_pool,
+                                        const std::int32_t* slots_dev,
+                                        const __nv_bfloat16* c_record,
+                                        const std::int32_t* n_commit_dev,
+                                        std::int32_t n_scalar, std::int32_t width) {
+    pdl_wait();
+    pdl_trigger();
+    c_record = pdl_coherent(c_record);
+    if (n_commit_dev != nullptr) n_commit_dev = pdl_coherent(n_commit_dev);
+    const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (chunk >= kChunksPerToken) { return; }
+    const int b    = static_cast<int>(blockIdx.y);
+    const int slot = slots_dev[b];
+    int n          = n_commit_dev != nullptr ? n_commit_dev[b] : n_scalar;
+    n              = n < 0 ? 0 : (n > width ? width : n);
+    if (n == 0) { return; }
+    const int ch0 = chunk * 8;
+    __nv_bfloat16* conv_state =
+        conv_state_pool + static_cast<std::int64_t>(slot) * kPleConvState * kStreamHidden;
+    const __nv_bfloat16* c_rec_b = c_record + static_cast<std::int64_t>(b * width) * kStreamHidden;
+#pragma unroll
+    for (int i = 0; i < kPleConvState; ++i) {
+        const int j     = n + i;
+        const uint4 val = j < kPleConvState
+                              ? *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0)
+                              : *reinterpret_cast<const uint4*>(
+                                    c_rec_b + static_cast<std::int64_t>(j - kPleConvState) *
+                                                  kStreamHidden +
+                                    ch0);
+        *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = val;
+    }
+}
+
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
@@ -328,6 +474,22 @@ void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void ple_gather_dequant_batched(const PleDeviceTable& table, const std::int32_t* tokens,
+                                std::int32_t batch, std::int32_t width,
+                                const std::int32_t* history_dev, __nv_bfloat16* E,
+                                cudaStream_t stream) {
+    const std::int32_t T = batch * width;
+    if (T <= 0) { return; }
+    if (table.data == nullptr || tokens == nullptr || history_dev == nullptr || E == nullptr ||
+        reinterpret_cast<std::uintptr_t>(table.data) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
+        throw std::invalid_argument("ple_gather_dequant_batched: invalid args");
+    }
+    CUDA_CHECK(pdl_launch(ple_gather_dequant_batched_fp8_kernel, dim3(static_cast<unsigned int>(T)),
+                          dim3(kDequantThreads), 0, stream, table, tokens, history_dev, width, E));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 std::size_t ple_mix_workspace_bytes(std::int32_t T) {
     return align_up<256>(static_cast<std::size_t>(T) * dims::kStreams * sizeof(float));
 }
@@ -367,6 +529,46 @@ void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
     CUDA_CHECK(pdl_launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                           dim3(kFoldThreads), 0, stream, conv_state, c_record, n_commit, 0,
                           max_commit));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                     const PleMixWeights& w, __nv_bfloat16* conv_state_pool,
+                     const std::int32_t* slots_dev, __nv_bfloat16* c_record, std::int32_t batch,
+                     std::int32_t width, bool commit_state, void* workspace,
+                     std::size_t workspace_bytes, cudaStream_t stream) {
+    const std::int32_t T = batch * width;
+    if (T <= 0) { return; }
+    if (workspace_bytes < ple_mix_workspace_bytes(T)) {
+        throw std::invalid_argument("ple_mix_batched: workspace too small");
+    }
+    auto* gate_sig = static_cast<float*>(workspace);
+    CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(T)),
+                          dim3(kMixThreads), 0, stream, X, K, V, w, c_record, gate_sig));
+    CUDA_CHECK(cudaGetLastError());
+    const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
+    CUDA_CHECK(pdl_launch(ple_conv_batched_kernel,
+                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
+                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_state_pool,
+                          slots_dev, c_record, gate_sig, batch, width));
+    CUDA_CHECK(cudaGetLastError());
+    if (commit_state) {
+        CUDA_CHECK(pdl_launch(ple_fold_batched_kernel,
+                              dim3(div_up(kChunksPerToken, kFoldThreads), static_cast<unsigned>(batch)),
+                              dim3(kFoldThreads), 0, stream, conv_state_pool, slots_dev, c_record,
+                              static_cast<const std::int32_t*>(nullptr), width, width));
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void ple_fold_batched(__nv_bfloat16* conv_state_pool, const std::int32_t* slots_dev,
+                      const __nv_bfloat16* c_record, const std::int32_t* n_commit_dev,
+                      std::int32_t batch, std::int32_t width, cudaStream_t stream) {
+    if (batch <= 0 || width <= 0) { return; }
+    CUDA_CHECK(pdl_launch(ple_fold_batched_kernel,
+                          dim3(div_up(kChunksPerToken, kFoldThreads), static_cast<unsigned>(batch)),
+                          dim3(kFoldThreads), 0, stream, conv_state_pool, slots_dev, c_record,
+                          n_commit_dev, 0, width));
     CUDA_CHECK(cudaGetLastError());
 }
 

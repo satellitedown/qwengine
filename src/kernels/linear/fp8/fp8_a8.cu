@@ -106,10 +106,15 @@ Fp8A8Workspace fp8_a8_workspace(void* base, std::size_t bytes, std::int32_t toke
 void launch_fp8_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t input_rows,
                             Fp8A8Workspace workspace, cudaStream_t stream) {
     switch (input_rows) {
+    case 256: return launch_exact<256, 64>(x, tokens, workspace, stream);
     case 384: return launch_exact<384, 64>(x, tokens, workspace, stream);
+    case 512: return launch_exact<512, 64>(x, tokens, workspace, stream);
     case 640: return launch_exact<640, 64>(x, tokens, workspace, stream);
+    case 2048: return launch_exact<2048, 256>(x, tokens, workspace, stream);
     case 2560: return launch_exact<2560, 256>(x, tokens, workspace, stream);
+    case 4096: return launch_exact<4096, 256>(x, tokens, workspace, stream);
     case 6144: return launch_exact<6144, 256>(x, tokens, workspace, stream);
+    case 8192: return launch_exact<8192, 256>(x, tokens, workspace, stream);
     case 10240: return launch_exact<10240, 256>(x, tokens, workspace, stream);
     default: throw std::invalid_argument("fp8 A8 quantize: unsupported K");
     }

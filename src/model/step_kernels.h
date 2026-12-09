@@ -13,8 +13,10 @@
 
 namespace qwengine::model {
 
-inline constexpr int32_t kStepMaxTokens = dims::kMaxStepTokens;
-inline constexpr int32_t kMtpDrafts = 3;
+inline constexpr int32_t kStepMaxTokens  = dims::kMaxStepTokens;
+inline constexpr int32_t kMtpDrafts      = 3;
+inline constexpr int32_t kMaxBatch       = 32;
+inline constexpr int32_t kMaxBatchTokens = kMaxBatch * kStepMaxTokens;
 
 // Device-resident step inputs, refreshed from device-mapped host memory at the start of every graph.
 struct alignas(16) StepInDev {
@@ -24,9 +26,38 @@ struct alignas(16) StepInDev {
   int32_t k;                          // drafts in this step (T = k + 1)
   int32_t length;                     // committed length (RNG position base)
   uint32_t seq;                       // exchange sequence number
-  int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
-  int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
-  int32_t pad[2];                     // keep sizeof(StepInDev) a multiple of 16 bytes
+  int32_t draft_kind;                 // 1: drafts are the previous step's MTP/DFlash drafts d1..dk
+  int32_t ple_history[2];             // [prev1, prev2] for VRAM-resident GPU PLE gather
+  int32_t slot;                       // active state slot [0 .. max_batch - 1]
+  int32_t pad0;                       // keep alignment multiple of 16 bytes
+  kernels::GdnStepControl gdn_ctrl;   // {slot, slot, 0, 0}; commit updated by verify accept
+  kernels::SamplingConfig sampling;   // active slot's sampling config + token_counts pointer
+};
+
+// Device-resident batched step inputs (B in [2..kMaxBatch], uniform stride W in {1..8}).
+struct alignas(16) BatchStepInDev {
+  int32_t tokens[kMaxBatchTokens];                // [B][W]
+  int32_t positions[kMaxBatchTokens];             // [B][W]
+  int32_t pos0[kMaxBatch];                        // [B] positions[b * W]
+  int32_t drafts[kMaxBatch][kStepMaxTokens];      // [B][k]
+  int32_t k[kMaxBatch];                           // [B] live draft count per sequence
+  int32_t length[kMaxBatch];                      // [B] committed length before step
+  uint32_t seq[kMaxBatch];                        // [B] RNG draw sequence number
+  int32_t draft_kind[kMaxBatch];                  // [B] 1 if drafts match slot_dists_[slot]
+  int32_t ple_history[kMaxBatch * 2];             // [B][2]
+  int32_t slots[kMaxBatch];                       // [B] state slot id per batch item
+  kernels::GdnStepControl gdn_ctrl[kMaxBatch];    // [B] {slot, slot, 0, 0}
+  kernels::SamplingConfig sampling[kMaxBatch];    // [B] per-slot sampling config
+};
+
+struct alignas(16) BatchStepOutDev {
+  int32_t licensed[kMaxBatch][kStepMaxTokens];    // [B][W]
+  int32_t licensed_count[kMaxBatch];              // [B] accepted + 1
+  int32_t accepted[kMaxBatch];                    // [B]
+  int32_t anchor[kMaxBatch];                      // [B] last licensed token
+  int32_t length[kMaxBatch];                      // [B] updated length
+  int32_t mtp_drafts[kMaxBatch * 7];              // [B][7] next DFlash2 drafts (stride 7)
+  int32_t target[kMaxBatch][kStepMaxTokens];      // [B][W] per-column argmax
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
@@ -75,6 +106,31 @@ void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStr
 
 // After speculative_accept (verify, T = k + 1): GDN fold commit count = accepted + 1.
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s);
+
+// Deferred GDN fold bookkeeping (double-buffered in-register fold on the next step).
+void step_set_gdn_pending(const StepOutDev* out, const int32_t* slot,
+                          kernels::GdnPendingFold* pending, cudaStream_t s);
+void step_clear_gdn_pending(const int32_t* slot, kernels::GdnPendingFold* pending, cudaStream_t s);
+void step_batch_set_gdn_pending(const BatchStepOutDev* out, const int32_t* slots,
+                                kernels::GdnPendingFold* pending, int32_t B, cudaStream_t s);
+void step_batch_clear_gdn_pending(const int32_t* slots, kernels::GdnPendingFold* pending, int32_t B,
+                                  cudaStream_t s);
+
+// Batched W = 1 bookkeeping after sample() for B sequences.
+void step_batch_finish_single(const BatchStepInDev* in, BatchStepOutDev* out, int32_t B,
+                              cudaStream_t s);
+
+// Batched verify GDN commit count: controls[b].commit = out->accepted[b] + 1 for b < B.
+void step_batch_set_gdn_commits(const BatchStepOutDev* out, kernels::GdnStepControl* controls,
+                                int32_t B, cudaStream_t s);
+
+// Gather/scatter per-slot DraftDistribution arrays (stride `per_slot` per slot/batch item).
+void step_gather_dists(const kernels::DraftDistribution* slot_dists, const int32_t* slots,
+                       int32_t B, int32_t per_slot, kernels::DraftDistribution* active_dists,
+                       cudaStream_t s);
+void step_scatter_dists(const kernels::DraftDistribution* active_dists, const int32_t* slots,
+                        int32_t B, int32_t per_slot, kernels::DraftDistribution* slot_dists,
+                        cudaStream_t s);
 
 // MTP round transition: alignment_ids[j] = j < A ? in.tokens[j+1] : out.anchor (j < T);
 // ar_positions[i] = in.positions[0] + A + 1 + i.

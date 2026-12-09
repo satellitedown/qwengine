@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/math.h"
+#include "kernels/dflash/dflash.h"
 #include "kernels/linear/linear.h"
 #include "model/step_kernels.h"
 
@@ -702,8 +703,36 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
                                cudaMemcpyHostToDevice, stream));
     gather_fp8_rows(lm_head_.codes, lm_head_.scales, d_voc, rows, kHidden, codes, scales, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
-    draft_vocab_ = d_voc;
+    draft_head_       = {codes, scales, nullptr, rows, kHidden};
+    nvfp4_draft_head_ = {};
+    draft_vocab_      = d_voc;
+}
+
+void ModelWeights::build_nvfp4_draft_head(const std::vector<std::int32_t>& vocab,
+                                          cudaStream_t stream) {
+    if (vocab.empty()) return;
+    const std::int32_t rows = static_cast<std::int32_t>(vocab.size());
+    if ((rows % 16) != 0) {
+        throw std::invalid_argument("build_nvfp4_draft_head: vocab size must be a multiple of 16");
+    }
+    const std::uint64_t cb = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden / 2));
+    const std::uint64_t sb = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden / 16));
+    const std::uint64_t fb = align_up_u64(std::uint64_t(rows) * sizeof(float));
+    const std::uint64_t vb = align_up_u64(std::uint64_t(rows) * sizeof(std::int32_t));
+    draft_                 = DeviceBuffer(cb + sb + fb + vb);
+    auto* base             = static_cast<std::uint8_t*>(draft_.p);
+    auto* codes            = base;
+    auto* scales           = base + cb;
+    auto* row_scales       = reinterpret_cast<float*>(base + cb + sb);
+    auto* d_voc            = reinterpret_cast<std::int32_t*>(base + cb + sb + fb);
+    CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    kernels::dflash_quantize_draft_head_nvfp4(lm_head_.codes, lm_head_.scales, d_voc, rows, codes,
+                                              scales, row_scales, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    draft_head_       = {};
+    nvfp4_draft_head_ = {codes, scales, row_scales, rows, kHidden};
+    draft_vocab_      = d_voc;
 }
 
 void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16,

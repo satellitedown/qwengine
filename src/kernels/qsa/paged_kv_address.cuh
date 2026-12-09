@@ -5,6 +5,8 @@
 // page p >> 6 at page offset p & 63. The PageMajor plane layout [page][head][64][Leading] is kept
 // so a real block table could be reintroduced by changing paged_kv_physical_page only.
 
+#include "kernels/qsa/qsa.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -19,6 +21,31 @@ static_assert(kPagedKVPageSize == (1 << kPagedKVPageShift));
 
 __device__ __forceinline__ std::int32_t paged_kv_physical_page(std::int32_t position) {
     return position >> kPagedKVPageShift;
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_lookup_page(const QsaPageTable& pt,
+                                                             std::int32_t batch_idx,
+                                                             std::int32_t position) {
+    const std::int32_t logical_page = position >> kPagedKVPageShift;
+    if (pt.tables == nullptr) return logical_page;
+    const std::int32_t slot = pt.slots != nullptr ? pt.slots[batch_idx] : 0;
+    return pt.tables[static_cast<std::int64_t>(slot) * pt.stride + logical_page];
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_lookup_block(const QsaPageTable& pt,
+                                                              std::int32_t batch_idx,
+                                                              std::int32_t logical_block) {
+    if (pt.tables == nullptr) return logical_block;
+    const std::int32_t logical_page = logical_block >> 4;  // 16 indexer blocks per 64-tok page
+    const std::int32_t slot         = pt.slots != nullptr ? pt.slots[batch_idx] : 0;
+    const std::int32_t phys_page =
+        pt.tables[static_cast<std::int64_t>(slot) * pt.stride + logical_page];
+    return (phys_page << 4) | (logical_block & 15);
+}
+
+__device__ __forceinline__ std::int32_t paged_kv_batch_index(const QsaPageTable& pt,
+                                                             std::int32_t token) {
+    return pt.width > 0 ? (token / pt.width) : 0;
 }
 
 template <int LeadingExtent, int HeadExtent>

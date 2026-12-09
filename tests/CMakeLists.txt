@@ -13,6 +13,7 @@ target_link_libraries(test_ple_and_kernels PRIVATE
   qwengine_kernels_ple
   qwengine_kernels_gr
   qwengine_kernels_head
+  qwengine_kernels_qsa
   qwengine_kernels_linear
   qwengine_io
   qwengine_core
@@ -45,3 +46,17 @@ target_link_libraries(test_loop PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME loop COMMAND test_loop)
+
+add_executable(test_batching test_batching.cu)
+qwengine_internal_includes(test_batching)
+target_link_libraries(test_batching PRIVATE
+  qwengine_engine
+  qwengine_kernels_ple
+  qwengine_kernels_gdn
+  qwengine_kernels_qsa
+  qwengine_kernels_gr
+  qwengine_kernels_head
+  qwengine_kernels_dflash
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME batching COMMAND test_batching)

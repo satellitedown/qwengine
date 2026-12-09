@@ -57,6 +57,10 @@ struct DFlashLayerWeights {
     Fp8Weight o_proj;        // [2048, 2048]
     Fp8Weight gate_up_proj;  // [12288, 2048] = gate [6144] | up [6144]
     Fp8Weight down_proj;     // [2048, 6144]
+    Nvfp4DraftHead qkv_nvfp4;      // optional NVFP4 [2560, 2048]
+    Nvfp4DraftHead o_nvfp4;        // optional NVFP4 [2048, 2048]
+    Nvfp4DraftHead gate_up_nvfp4;  // optional interleaved NVFP4 [12288, 2048]
+    Nvfp4DraftHead down_nvfp4;     // optional NVFP4 [2048, 6144]
 };
 
 struct DFlashSelectorWeights {
@@ -83,7 +87,9 @@ public:
         return layers_.at(std::size_t(i));
     }
     [[nodiscard]] const DFlashSelectorWeights& selector() const noexcept { return selector_; }
-    [[nodiscard]] std::uint64_t vram_bytes() const noexcept { return fp8_.bytes + bf16_.bytes; }
+    [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
+        return fp8_.bytes + bf16_.bytes + nvfp4_.bytes;
+    }
     [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_read_; }
 
     // Returns tap slot 0..4 if main decoder layer `l` is a capture site (`target_layer_ids[s] + 1`),
@@ -99,6 +105,7 @@ private:
     DFlashConfig cfg_;
     DeviceBuffer fp8_;
     DeviceBuffer bf16_;
+    DeviceBuffer nvfp4_;
     Fp8Weight fc_;
     const __nv_bfloat16* hidden_norm_ = nullptr;
     const __nv_bfloat16* norm_        = nullptr;

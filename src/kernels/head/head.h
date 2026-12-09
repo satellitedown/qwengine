@@ -163,6 +163,26 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         cudaStream_t stream, const DraftDistribution* draft_dist = nullptr,
                         const std::int32_t* draft_kind = nullptr);
 
+// Batched speculative accept across `batch` independent sequences in 2 launches total.
+// Handles greedy (with or without penalties) and sampled (with or without penalties / coupled
+// draft distributions) in the same batch without a separate argmax pass. Workspace must hold
+// `batch` 256-byte-aligned slices of speculative_accept_workspace_bytes(token_domain, k).
+[[nodiscard]] std::size_t speculative_accept_batched_workspace_bytes(std::int32_t token_domain,
+                                                                     std::int32_t max_drafts,
+                                                                     std::int32_t max_batch);
+
+void speculative_accept_batched(const float* logits, const std::int32_t* drafts,
+                                std::int32_t drafts_stride, const std::int32_t* current_extent,
+                                std::int32_t batch, std::int32_t k, std::int32_t token_domain,
+                                const SamplingConfig* configs, const std::int32_t* in_length,
+                                std::int32_t* out_length, std::int32_t* anchor,
+                                std::int32_t* licensed_tokens, std::int32_t licensed_stride,
+                                std::int32_t* licensed_count, std::int32_t* accepted,
+                                void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                                const DraftDistribution* draft_dist = nullptr,
+                                std::int32_t draft_dist_stride      = 0,
+                                const std::int32_t* draft_kind      = nullptr);
+
 /**
  * MTP round transition after acceptance (k = verify width - 1, A = clamp(*accepted, 0, k)):
  *   alignment_ids[j] = verify_ids[j+1] for j < A, else *next_anchor   (device I32 [k+1]; the

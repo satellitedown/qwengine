@@ -31,10 +31,17 @@ void gr_norm(const float* X, std::int32_t tokens, const float* hc_norm,
 // reduces the stream-s slice of eight down rows; the four stream partials of each row meet in
 // rank 0 over distributed shared memory. Deterministic, and each token's results are independent
 // of `tokens`. Versus gr_norm + the SiluQuarter linear, only FP32 summation orders differ.
-inline constexpr std::int32_t kGrNormDownMaxTokens = 16;
+inline constexpr std::int32_t kGrNormDownMaxTokens = 64;
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
                   __nv_bfloat16* r, cudaStream_t stream);
+
+// 16-way K-split BF16 Tensor Core GR down [256, 8192] + silu(acc / 4) for batched T in [1, 64].
+// Reads the 2 MiB FP8 down weights once across 256 CTAs (16 row-tiles x 16 K-splits).
+// `partials` must hold at least 16 * tokens * 256 floats (1 MiB for T = 64).
+void gr_down_ksplit_mma(const __nv_bfloat16* Xn, std::int32_t tokens,
+                        const std::uint8_t* down_codes, const __nv_bfloat16* down_scales,
+                        float* partials, __nv_bfloat16* r, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

@@ -29,7 +29,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
                                     std::to_string(dims::kMaxStepTokens));
     }
-    if (options_.logit_rows < dims::kMaxStepTokens) options_.logit_rows = dims::kMaxStepTokens;
+    if (options_.max_batch < 1 || options_.max_batch > 32) {
+        throw std::invalid_argument("max_batch must be in [1, 32]");
+    }
+    const int32_t min_logit_rows = options_.max_batch * dims::kMaxStepTokens;
+    if (options_.logit_rows < min_logit_rows) options_.logit_rows = min_logit_rows;
 
     const auto t0 = std::chrono::steady_clock::now();
     config_       = ModelConfig::from_model_dir(options_.model_dir);
@@ -71,11 +75,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
 
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
+            bool use_nvfp4_head = has_dflash && !options_.dense_bf16;
+            if (const char* env = std::getenv("QWENGINE_DFLASH_NVFP4_HEAD")) {
+                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) {
+                    use_nvfp4_head = false;
+                } else if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0) {
+                    use_nvfp4_head = !options_.dense_bf16;
+                }
+            }
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
             std::error_code ec;
             const auto bytes = std::filesystem::file_size(vocab_path, ec);
             std::vector<int32_t> vocab;
-            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+            if (!use_nvfp4_head && !ec &&
+                (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
                 vocab.resize(bytes / sizeof(int32_t));
                 std::ifstream in(vocab_path, std::ios::binary);
                 if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
@@ -84,13 +97,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             } else {
                 // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
                 // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
-                // <tool_call>, etc.). 32,768 rows (64 MiB) or 49,152 rows (96 MiB) stay L2-resident
-                // on RTX 5090 while target verification always uses the full 248,320-row lm_head.
-                int32_t draft_vocab_size = kDefaultDraftVocab;
+                // <tool_call>, etc.). 32,768 NVFP4 rows pack into 36.1 MiB (leaving ~60 MiB of
+                // L2 free for activations/KV) while the 512-token supplement covers rare/code
+                // tokens and target verification always uses the untouched 248,320-row FP8 lm_head.
+                int32_t draft_vocab_size = use_nvfp4_head ? 32768 : kDefaultDraftVocab;
                 if (has_dflash) {
                     if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
                         const int v = std::atoi(env);
-                        if (v == 32768 || v == 49152) draft_vocab_size = v;
+                        if (use_nvfp4_head) {
+                            if (v >= 16384 && v <= dims::kVocab && (v % 16) == 0) {
+                                draft_vocab_size = v;
+                            }
+                        } else if (v == 32768 || v == 49152) {
+                            draft_vocab_size = v;
+                        }
                     }
                 }
                 constexpr int32_t kSpecialBase  = 248044;
@@ -102,7 +122,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                     vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
                 }
             }
-            weights_.build_draft_head(vocab, stream_);
+            if (use_nvfp4_head) {
+                weights_.build_nvfp4_draft_head(vocab, stream_);
+            } else {
+                weights_.build_draft_head(vocab, stream_);
+            }
             if (has_dflash) {
                 dflash_in_draft_vocab_.assign(dims::kVocab, 0);
                 for (int32_t id : vocab) {
@@ -113,8 +137,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
             }
-            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
-                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+            const double head_mib =
+                use_nvfp4_head
+                    ? double(vocab.size()) * (dims::kHidden / 2 + dims::kHidden / 16 + 4) /
+                          double(1 << 20)
+                    : double(vocab.size()) * dims::kHidden / double(1 << 20);
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB {}){}", vocab.size(),
+                         head_mib, use_nvfp4_head ? "NVFP4 L2-pinned" : "FP8",
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
 
@@ -122,20 +151,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
-        StateOptions sopt;
-        sopt.max_context     = options_.max_context;
-        sopt.kv_format       = options_.kv;
-        sopt.has_mtp         = options_.mtp;
-        sopt.has_dflash      = has_dflash;
-        sopt.loop_passes     = loop_weights_.num_passes();
-        sopt.loop_core_start = loop_weights_.core_start();
-        sopt.loop_core_end   = loop_weights_.core_end();
-        state_               = std::make_unique<ModelState>(sopt);
+        const int32_t aligned_ctx =
+            (options_.max_context + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens *
+            kernels::kQsaKvPageTokens;
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
         wsopt.logit_rows = options_.logit_rows;
-        wsopt.max_blocks = (state_->capacity() + 3) / 4;
+        wsopt.max_blocks = (aligned_ctx + 3) / 4;
+        wsopt.max_batch  = options_.max_batch;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
         wsopt.has_loop   = loop_weights_.loaded();
@@ -209,6 +233,66 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
         input_staging_ = std::make_unique<PinnedHostBuffer>(
             sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
+
+        StateOptions sopt;
+        sopt.max_context     = options_.max_context;
+        sopt.max_batch       = options_.max_batch;
+        sopt.kv_format       = options_.kv;
+        sopt.has_mtp         = options_.mtp;
+        sopt.has_dflash      = has_dflash;
+        sopt.loop_passes     = loop_weights_.num_passes();
+        sopt.loop_core_start = loop_weights_.core_start();
+        sopt.loop_core_end   = loop_weights_.core_end();
+        sopt.kv_pool_tokens  = options_.kv_pool_tokens;
+        if (sopt.kv_pool_tokens <= 0) {
+            if (options_.max_batch <= 1) {
+                sopt.kv_pool_tokens = aligned_ctx;
+            } else {
+                std::size_t free_b = 0, total_b = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                StateOptions probe   = sopt;
+                probe.max_context    = kernels::kQsaKvPageTokens;
+                probe.kv_pool_tokens = kernels::kQsaKvPageTokens;
+                const std::size_t base_state =
+                    ModelState::device_bytes(probe) +
+                    std::size_t(options_.max_batch) *
+                        std::size_t(aligned_ctx / kernels::kQsaKvPageTokens) * sizeof(int32_t);
+                const std::size_t reserve =
+                    std::min<std::size_t>(6ull << 30, total_b / 8);
+                const std::size_t avail =
+                    free_b > (base_state + reserve) ? (free_b - base_state - reserve) : 0;
+                const int32_t base_qsa = options_.mtp ? kQsaCaches : (kQsaCaches - 1);
+                int32_t core_qsa       = 0;
+                if (sopt.loop_passes > 1) {
+                    for (int32_t l = sopt.loop_core_start; l < sopt.loop_core_end; ++l) {
+                        if (dims::is_qsa_layer(l)) ++core_qsa;
+                    }
+                }
+                const int32_t num_qsa = base_qsa + (sopt.loop_passes - 1) * core_qsa;
+                const std::size_t bytes_per_page =
+                    std::size_t(num_qsa) *
+                    (kernels::qsa_kv_bytes_per_token(options_.kv) * kernels::kQsaKvPageTokens +
+                     16ull * 128ull * sizeof(__nv_bfloat16));
+                const std::size_t affordable_pages = bytes_per_page > 0 ? (avail / bytes_per_page) : 0;
+                constexpr int32_t kDefaultAutoPoolMaxTokens = 7340032;  // 7M tokens
+                const int32_t min_pages = aligned_ctx / kernels::kQsaKvPageTokens;
+                const int32_t max_pages =
+                    std::max(min_pages, kDefaultAutoPoolMaxTokens / kernels::kQsaKvPageTokens);
+                const int32_t chosen_pages = static_cast<int32_t>(std::clamp<std::size_t>(
+                    affordable_pages, static_cast<std::size_t>(min_pages),
+                    static_cast<std::size_t>(max_pages)));
+                sopt.kv_pool_tokens = chosen_pages * kernels::kQsaKvPageTokens;
+            }
+        }
+        state_ = std::make_unique<ModelState>(sopt);
+
+        slot_ids_dev_ = DeviceBuffer(sizeof(int32_t) * std::size_t(options_.max_batch));
+        std::vector<int32_t> host_slot_ids(std::size_t(options_.max_batch));
+        for (int32_t i = 0; i < options_.max_batch; ++i) host_slot_ids[std::size_t(i)] = i;
+        CUDA_CHECK(cudaMemcpyAsync(slot_ids_dev_.p, host_slot_ids.data(),
+                                   sizeof(int32_t) * std::size_t(options_.max_batch),
+                                   cudaMemcpyHostToDevice, stream_));
+        slots_.resize(std::size_t(options_.max_batch));
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -258,16 +342,20 @@ ModelRuntime::~ModelRuntime() {
 }
 
 void ModelRuntime::reset_sequence() {
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    state_->reset(stream_);
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = io::NgramHistory::start(eos);
-    position_  = 0;
-    last_rows_ = 0;
+    reset_slot(0);
     reset_dflash_supplement();
 }
 
+void ModelRuntime::reset_slot(int32_t slot) {
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    state_->reset_slot(slot, stream_);
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    SlotMeta& m = slots_.at(std::size_t(slot));
+    m.history   = io::NgramHistory::start(eos);
+    m.position  = 0;
+    m.last_rows = 0;
+}
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
     if (dflash_in_draft_vocab_.empty()) return;
     if (++dflash_supp_epoch_ == 0) {
@@ -322,18 +410,20 @@ uint32_t ModelRuntime::next_seq() {
     return seq_;
 }
 
-void ModelRuntime::commit(std::span<const int32_t> tokens) {
+void ModelRuntime::commit_slot(int32_t slot, std::span<const int32_t> tokens) {
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_ = history_.advanced(tokens.data(), int(tokens.size()), eos);
-    position_ += int32_t(tokens.size());
+    SlotMeta& m = slots_.at(std::size_t(slot));
+    m.history   = m.history.advanced(tokens.data(), int(tokens.size()), eos);
+    m.position += int32_t(tokens.size());
     note_dflash_tokens(tokens);
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
                            std::optional<int32_t> next_token) {
     if (tokens.empty()) return;
-    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+    SlotMeta& m = slots_.at(0);
+    if (m.position + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
     }
     note_dflash_tokens(tokens);
@@ -342,19 +432,41 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
         // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
-        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
+        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - m.position % 4096);
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
+        prefill_chunk(0, tokens.data() + done, T, has_next, next, hooks);
         done += std::size_t(T);
     }
 }
 
-void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+void ModelRuntime::prefill_slot_chunk(int32_t slot, std::span<const int32_t> tokens,
+                                      std::optional<int32_t> next_token,
+                                      const PrefillHooks* hooks) {
+    if (tokens.empty()) return;
+    SlotMeta& m = slots_.at(std::size_t(slot));
+    const auto T = static_cast<int32_t>(tokens.size());
+    if (T > options_.prefill_chunk) {
+        throw std::invalid_argument("prefill_slot_chunk: chunk exceeds prefill_chunk");
+    }
+    if (m.position + int64_t(T) > options_.max_context) {
+        throw std::length_error("prompt exceeds the context capacity");
+    }
+    note_dflash_tokens(tokens);
+    prefill_chunk(slot, tokens.data(), T, next_token.has_value(), next_token.value_or(0), hooks);
+}
+
+void ModelRuntime::prefill_chunk(int32_t slot, const int32_t* tokens, int32_t T, bool has_next,
+                                 int32_t next, const PrefillHooks* hooks) {
     Workspace& w     = ws();
-    const int32_t p0 = position_;
+    SlotMeta& m      = slots_.at(std::size_t(slot));
+    const int32_t p0 = m.position;
+    if (p0 > 0) {
+        for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+            kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), slot, stream_);
+        }
+    }
 
     auto* stage = static_cast<int32_t*>(input_staging_->data());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -372,7 +484,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (ple_in_vram()) {
         ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
     } else {
-        ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+        ple_store_->gather_tokens(tokens, T, m.history, ple_staging_host());
     }
 
     StepIo io;
@@ -381,8 +493,10 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.positions     = w.positions;
     io.pass          = Pass::Prefill;
     io.last_position = p0 + T - 1;
-    io.ple_prev1     = history_.prev1;
-    io.ple_prev2     = history_.prev2;
+    io.ple_prev1     = m.history.prev1;
+    io.ple_prev2     = m.history.prev2;
+    io.slot_host     = slot;
+    io.page_table    = state_->qsa_page_table(slot_id_dev(slot), 0);
 
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
@@ -425,53 +539,63 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             }
         }
         if (dflash_weights_.loaded()) {
-            forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
+            forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_, 1, nullptr, slot);
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = history_.advanced(tokens, T, eos);
-    position_ += T;
-    last_rows_ = T;
-    if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
+    m.history   = m.history.advanced(tokens, T, eos);
+    m.position += T;
+    m.last_rows = T;
+    if (hooks && hooks->after_chunk) hooks->after_chunk(m.position);
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {
     std::size_t total = 0;
-    for (const auto& r : state_->snapshot_regions()) total += (r.bytes + 255) / 256 * 256;
+    for (const auto& r : state_->snapshot_regions(0)) total += (r.bytes + 255) / 256 * 256;
     return total;
 }
 
-void ModelRuntime::snapshot_to(void* host) const {
+void ModelRuntime::snapshot_slot_to(int32_t slot, void* host) const {
     auto* dst = static_cast<unsigned char*>(host);
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), slot, stream_);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
+    for (const auto& r : state_->snapshot_regions(slot)) {
         CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
         dst += (r.bytes + 255) / 256 * 256;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-void ModelRuntime::restore_from(const void* host, int32_t position,
-                                const io::NgramHistory& history) {
+void ModelRuntime::restore_slot_from(int32_t slot, const void* host, int32_t position,
+                                     const io::NgramHistory& history) {
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("snapshot position");
     }
     const auto* src = static_cast<const unsigned char*>(host);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    for (const auto& r : state_->snapshot_regions()) {
+    for (const auto& r : state_->snapshot_regions(slot)) {
         CUDA_CHECK(cudaMemcpyAsync(r.data, src, r.bytes, cudaMemcpyHostToDevice, stream_));
         src += (r.bytes + 255) / 256 * 256;
     }
-    const kernels::GdnStepControl control{0, 0, 0, 0};
-    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
+    const kernels::GdnStepControl control{slot, slot, 0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(slot), &control, sizeof(control),
                                cudaMemcpyHostToDevice, stream_));
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        if (state_->gdn_records(p).pending != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(state_->gdn_records(p).pending + slot, 0,
+                                       sizeof(kernels::GdnPendingFold), stream_));
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    position_  = position;
-    history_   = history;
-    last_rows_ = 0;
+    SlotMeta& m = slots_.at(std::size_t(slot));
+    m.position  = position;
+    m.history   = history;
+    m.last_rows = 0;
 }
 
 std::string ModelRuntime::summary() const {
@@ -484,9 +608,12 @@ std::string ModelRuntime::summary() const {
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
       << double(ple_store_->table_bytes()) / kGiB << " GiB, "
-      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
+      << "ctx " << options_.max_context << ", kv_pool " << state_->kv_pool_capacity()
+      << " (" << state_->total_pages() << " pages), max_batch " << options_.max_batch
+      << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
+          : options_.kv == kernels::QsaKvFormat::K4V4 ? "k4v4"
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");

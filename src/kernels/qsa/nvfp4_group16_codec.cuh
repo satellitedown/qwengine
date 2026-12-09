@@ -8,6 +8,7 @@
 #include "kernels/common/memory.cuh"
 #include "kernels/qsa/paged_kv_address.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -98,6 +99,35 @@ kv_cache_nvfp4_quantize_group16(const float* source) {
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
         values[pair] = make_float2(source[2 * pair], source[2 * pair + 1]);
+        max_abs      = fmaxf(max_abs, fabsf(values[pair].x));
+        max_abs      = fmaxf(max_abs, fabsf(values[pair].y));
+    }
+
+    KVCacheNvfp4QuantizedGroup16 result{};
+    if (max_abs == 0.0F) return result;
+
+    const float raw_scale = __fdiv_rn(max_abs, kKVCacheNvfp4MaxFinite);
+    const float bounded =
+        fminf(kKVCacheNvfp4ScaleMaximum, fmaxf(kKVCacheNvfp4ScaleMinimum, raw_scale));
+    result.scale                  = __nv_cvt_float_to_fp8(bounded, __NV_SATFINITE, __NV_E4M3);
+    const float represented_scale = detail::decode_nvfp4_e4m3(result.scale);
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+        values[pair].x = __fdiv_rn(values[pair].x, represented_scale);
+        values[pair].y = __fdiv_rn(values[pair].y, represented_scale);
+    }
+    detail::pack_nvfp4_e2m1x16(values, result.codes_lo, result.codes_hi);
+    return result;
+}
+
+__device__ __forceinline__ KVCacheNvfp4QuantizedGroup16
+kv_cache_nvfp4_quantize_group16_bf16(const __nv_bfloat16* source) {
+    const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(source);
+    float2 values[8];
+    float max_abs = 0.0F;
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+        values[pair] = __bfloat1622float2(pairs[pair]);
         max_abs      = fmaxf(max_abs, fabsf(values[pair].x));
         max_abs      = fmaxf(max_abs, fabsf(values[pair].y));
     }

@@ -26,6 +26,80 @@ __global__ void set_commit_kernel(const StepOutDev* out, kernels::GdnStepControl
   if (threadIdx.x == 0) control->commit = out->accepted + 1;
 }
 
+__global__ void batch_finish_single_kernel(const BatchStepInDev* in, BatchStepOutDev* out,
+                                           int32_t B) {
+  const int b = int(threadIdx.x);
+  if (b >= B) return;
+  out->licensed_count[b] = 1;
+  out->accepted[b] = 0;
+  out->anchor[b] = out->licensed[b][0];
+  out->length[b] = in->length[b] + 1;
+}
+
+__global__ void batch_set_commits_kernel(const BatchStepOutDev* out,
+                                         kernels::GdnStepControl* controls, int32_t B) {
+  const int b = int(threadIdx.x);
+  if (b >= B) return;
+  controls[b].commit = out->accepted[b] + 1;
+}
+
+__global__ void set_gdn_pending_kernel(const StepOutDev* out, const int32_t* slot_ptr,
+                                       kernels::GdnPendingFold* pending) {
+  if (threadIdx.x != 0) return;
+  const int32_t sl = slot_ptr ? *slot_ptr : 0;
+  const auto prev  = pending[sl];
+  const int32_t wb = (prev.commit > 0) ? (prev.bank ^ 1) : 0;
+  pending[sl]      = {out->accepted + 1, wb};
+}
+
+__global__ void clear_gdn_pending_kernel(const int32_t* slot_ptr,
+                                         kernels::GdnPendingFold* pending) {
+  if (threadIdx.x != 0) return;
+  const int32_t sl = slot_ptr ? *slot_ptr : 0;
+  pending[sl]      = {0, 0};
+}
+
+__global__ void batch_set_gdn_pending_kernel(const BatchStepOutDev* out, const int32_t* slots,
+                                             kernels::GdnPendingFold* pending, int32_t B) {
+  const int b = int(threadIdx.x);
+  if (b >= B) return;
+  const int32_t sl = slots[b];
+  const auto prev  = pending[sl];
+  const int32_t wb = (prev.commit > 0) ? (prev.bank ^ 1) : 0;
+  pending[sl]      = {out->accepted[b] + 1, wb};
+}
+
+__global__ void batch_clear_gdn_pending_kernel(const int32_t* slots,
+                                               kernels::GdnPendingFold* pending, int32_t B) {
+  const int b = int(threadIdx.x);
+  if (b >= B) return;
+  pending[slots[b]] = {0, 0};
+}
+
+__global__ void gather_dists_kernel(const kernels::DraftDistribution* slot_dists,
+                                    const int32_t* slots, int32_t B, int32_t per_slot,
+                                    kernels::DraftDistribution* active_dists) {
+  const int b = int(blockIdx.x);
+  if (b >= B) return;
+  const int slot = slots ? slots[b] : b;
+  const int n_int4 = (per_slot * int(sizeof(kernels::DraftDistribution))) / 16;
+  const auto* src = reinterpret_cast<const int4*>(slot_dists + std::size_t(slot) * per_slot);
+  auto* dst = reinterpret_cast<int4*>(active_dists + std::size_t(b) * per_slot);
+  for (int i = int(threadIdx.x); i < n_int4; i += int(blockDim.x)) dst[i] = src[i];
+}
+
+__global__ void scatter_dists_kernel(const kernels::DraftDistribution* active_dists,
+                                     const int32_t* slots, int32_t B, int32_t per_slot,
+                                     kernels::DraftDistribution* slot_dists) {
+  const int b = int(blockIdx.x);
+  if (b >= B) return;
+  const int slot = slots ? slots[b] : b;
+  const int n_int4 = (per_slot * int(sizeof(kernels::DraftDistribution))) / 16;
+  const auto* src = reinterpret_cast<const int4*>(active_dists + std::size_t(b) * per_slot);
+  auto* dst = reinterpret_cast<int4*>(slot_dists + std::size_t(slot) * per_slot);
+  for (int i = int(threadIdx.x); i < n_int4; i += int(blockDim.x)) dst[i] = src[i];
+}
+
 __global__ void logit_gaps_kernel(const float* logits, StepOutDev* out) {
   __shared__ float first[256], second[256];
   const int lane = threadIdx.x;
@@ -498,6 +572,55 @@ void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStr
 
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s) {
   set_commit_kernel<<<1, 32, 0, s>>>(out, control);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_set_gdn_pending(const StepOutDev* out, const int32_t* slot,
+                          kernels::GdnPendingFold* pending, cudaStream_t s) {
+  set_gdn_pending_kernel<<<1, 32, 0, s>>>(out, slot, pending);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_clear_gdn_pending(const int32_t* slot, kernels::GdnPendingFold* pending, cudaStream_t s) {
+  clear_gdn_pending_kernel<<<1, 32, 0, s>>>(slot, pending);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_set_gdn_pending(const BatchStepOutDev* out, const int32_t* slots,
+                                kernels::GdnPendingFold* pending, int32_t B, cudaStream_t s) {
+  batch_set_gdn_pending_kernel<<<1, 64, 0, s>>>(out, slots, pending, B);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_clear_gdn_pending(const int32_t* slots, kernels::GdnPendingFold* pending, int32_t B,
+                                  cudaStream_t s) {
+  batch_clear_gdn_pending_kernel<<<1, 64, 0, s>>>(slots, pending, B);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_finish_single(const BatchStepInDev* in, BatchStepOutDev* out, int32_t B,
+                              cudaStream_t s) {
+  batch_finish_single_kernel<<<1, 64, 0, s>>>(in, out, B);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_set_gdn_commits(const BatchStepOutDev* out, kernels::GdnStepControl* controls,
+                                int32_t B, cudaStream_t s) {
+  batch_set_commits_kernel<<<1, 64, 0, s>>>(out, controls, B);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_gather_dists(const kernels::DraftDistribution* slot_dists, const int32_t* slots,
+                       int32_t B, int32_t per_slot, kernels::DraftDistribution* active_dists,
+                       cudaStream_t s) {
+  gather_dists_kernel<<<B, 128, 0, s>>>(slot_dists, slots, B, per_slot, active_dists);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_scatter_dists(const kernels::DraftDistribution* active_dists, const int32_t* slots,
+                        int32_t B, int32_t per_slot, kernels::DraftDistribution* slot_dists,
+                        cudaStream_t s) {
+  scatter_dists_kernel<<<B, 128, 0, s>>>(active_dists, slots, B, per_slot, slot_dists);
   CUDA_CHECK(cudaGetLastError());
 }
 

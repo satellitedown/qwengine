@@ -56,8 +56,9 @@ std::uint64_t parse_u64(const char* text, const char* label) {
 KvCacheStorage parse_kv_storage(std::string_view value) {
     if (value == "k8v8") return KvCacheStorage::K8V8;
     if (value == "k8v4") return KvCacheStorage::K8V4;
+    if (value == "k4v4" || value == "nvfp4") return KvCacheStorage::K4V4;
     if (value == "bf16") return KvCacheStorage::BF16;
-    throw std::invalid_argument("invalid --kv (expected k8v8|k8v4|bf16): " + std::string(value));
+    throw std::invalid_argument("invalid --kv (expected k8v8|k8v4|k4v4|bf16): " + std::string(value));
 }
 
 SpeculativeBackend parse_spec_backend(std::string_view value) {
@@ -111,6 +112,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
                                          std::string(ref));
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
+    } else if (arg == "--max-batch") {
+        options.max_batch = parse_u32(value("--max-batch"), "max-batch");
+    } else if (arg == "--kv-pool-tokens") {
+        options.kv_pool_tokens = parse_u32(value("--kv-pool-tokens"), "kv-pool-tokens");
     } else if (arg == "--prefill-chunk") {
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
@@ -164,6 +169,9 @@ bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
 void validate_engine_options(const EngineOptions& options) {
     if (options.model_dir.empty()) throw std::invalid_argument("--model-dir is required");
     if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
+    if (options.max_batch < 1 || options.max_batch > 32) {
+        throw std::invalid_argument("--max-batch must be in [1,32]");
+    }
     if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8");
     }
@@ -181,10 +189,12 @@ std::string engine_flags_usage() {
            "  --loop-depth N            core loop passes (1=off, 2, 3; default: adapter default)\n"
            "  --loop-cd-omega F         LoopCD-Hidden extrapolation weight [0,2] (default: adapter default)\n"
            "  --loop-cd-ref first|prev  LoopCD-Hidden reference pass (default: adapter default)\n"
-           "  --ctx N                   max context tokens (default 131072)\n"
+           "  --ctx N                   max context tokens per request (default 131072)\n"
+           "  --max-batch N             max concurrent decoding requests, 1..32 (default 8)\n"
+           "  --kv-pool-tokens N        shared paged KV pool capacity in tokens (0 = auto)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
-           "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
+           "  --kv k8v8|k8v4|k4v4|bf16  KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"

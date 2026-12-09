@@ -35,6 +35,8 @@ struct RuntimeOptions {
     std::filesystem::path model_dir;
     int32_t max_context              = 131072;
     int32_t prefill_chunk            = 4096;
+    int32_t max_batch                = 1;
+    int32_t kv_pool_tokens           = 0;  // 0 => auto (max_context when max_batch==1, else VRAM-sized)
     kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;
     bool dense_bf16                  = false;
     kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
@@ -98,37 +100,63 @@ public:
         return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
     }
 
-    // New sequence: zero all state, position 0, n-gram history at sequence start.
+    // New sequence (slot 0) or specific active slot: zero recurrent/conv/ring state, pos 0.
     void reset_sequence();
-    [[nodiscard]] int32_t position() const noexcept { return position_; }
-    [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+    void reset_slot(int32_t slot);
+    [[nodiscard]] int32_t max_batch() const noexcept { return options_.max_batch; }
+    [[nodiscard]] int32_t position(int32_t slot = 0) const noexcept {
+        return slots_.at(std::size_t(slot)).position;
+    }
+    [[nodiscard]] const io::NgramHistory& ngram_history(int32_t slot = 0) const noexcept {
+        return slots_.at(std::size_t(slot)).history;
+    }
 
-    // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
-    // enabled, the MTP layer runs over every prompt position whose next token is known.
+    // Eager prefill of `tokens` at the current position (chunks of prefill_chunk).
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
                  std::optional<int32_t> next_token = std::nullopt);
-    [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+    // Single-chunk prefill into `slot` (allows interleaving prefill chunks with batched decode).
+    void prefill_slot_chunk(int32_t slot, std::span<const int32_t> tokens,
+                            std::optional<int32_t> next_token = std::nullopt,
+                            const PrefillHooks* hooks         = nullptr);
+    [[nodiscard]] int32_t last_rows(int32_t slot = 0) const noexcept {
+        return slots_.at(std::size_t(slot)).last_rows;
+    }
 
     // Next nonzero step sequence number (used by draft RNG).
     uint32_t next_seq();
 
     // Advance position/history after tokens were committed by a decode/verify step.
-    void commit(std::span<const int32_t> tokens);
+    void commit(std::span<const int32_t> tokens) { commit_slot(0, tokens); }
+    void commit_slot(int32_t slot, std::span<const int32_t> tokens);
 
     // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
     void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
     void note_dflash_tokens(std::span<const int32_t> tokens);
     void sync_dflash_supplement(cudaStream_t s);
 
-    // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
+    // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings, DFlash2 rings).
     [[nodiscard]] std::size_t snapshot_bytes() const;
-    void snapshot_to(void* host) const;
-    void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
+    void snapshot_to(void* host) const { snapshot_slot_to(0, host); }
+    void snapshot_slot_to(int32_t slot, void* host) const;
+    void restore_from(const void* host, int32_t position, const io::NgramHistory& history) {
+        restore_slot_from(0, host, position, history);
+    }
+    void restore_slot_from(int32_t slot, const void* host, int32_t position,
+                           const io::NgramHistory& history);
+
+    [[nodiscard]] const int32_t* slot_id_dev(int32_t slot) const noexcept {
+        return static_cast<const int32_t*>(slot_ids_dev_.p) + slot;
+    }
 
     [[nodiscard]] std::string summary() const;
 
 private:
-    void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
+    struct SlotMeta {
+        io::NgramHistory history{};
+        int32_t position  = 0;
+        int32_t last_rows = 0;
+    };
+    void prefill_chunk(int32_t slot, const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks);
 
     RuntimeOptions options_;
@@ -148,10 +176,9 @@ private:
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::unique_ptr<Forward> forward_;
-    io::NgramHistory history_{};
-    int32_t position_  = 0;
-    int32_t last_rows_ = 0;
-    uint32_t seq_      = 0;
+    DeviceBuffer slot_ids_dev_;
+    std::vector<SlotMeta> slots_;
+    uint32_t seq_       = 0;
 
     // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
     std::vector<uint8_t> dflash_in_draft_vocab_;

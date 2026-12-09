@@ -47,10 +47,17 @@ struct StepIo {
     Pass pass                      = Pass::Prefill;
     // Prefill only: host copy of positions[T-1] (sizes the indexer score grid).
     int32_t last_position          = 0;
-    // VRAM-resident PLE n-gram history: device [2] {prev1, prev2} for graphs, or host scalars for prefill.
+    // VRAM-resident PLE n-gram history: device [2*batch] {prev1, prev2} for graphs, or host scalars for prefill.
     const int32_t* ple_history_dev = nullptr;
     int32_t ple_prev1              = dims::kEosToken;
     int32_t ple_prev2              = dims::kEosToken;
+    // Multi-slot / continuous-batching metadata (defaults preserve single-sequence behavior).
+    int32_t batch                           = 1;        // concurrent sequences (1..max_batch)
+    int32_t width                           = 0;        // tokens/seq when batch > 1 (T = batch * width)
+    const int32_t* slots_dev                = nullptr;  // device [batch] slot indices (null => slot_host)
+    int32_t slot_host                       = 0;        // host slot index for Prefill / single-seq
+    const kernels::GdnStepControl* gdn_ctrl = nullptr;  // device [batch] GDN controls (null => slot_host)
+    kernels::QsaPageTable page_table{};                 // logical->physical page table (empty => identity)
 };
 
 struct ForwardContext {
@@ -114,13 +121,18 @@ public:
     // valid_count guard so only committed rows enter the sliding-window ring).
     void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                     const int32_t* valid_count_dev, int32_t pos0_host,
-                                    cudaStream_t s);
-    // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
+                                    cudaStream_t s, int32_t batch = 1,
+                                    const int32_t* slots_dev = nullptr, int32_t slot_host = 0);
+    // DFlash2 5-layer block-diffusion draft + candidate selector. Writes (block_size-1) drafts &
+    // dists per batch item with fixed output stride kDflashDraftSlots (7) so adaptive block sizes
+    // stay aligned across batch-size transitions.
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s);
+                            cudaStream_t s, int32_t batch = 1,
+                            const int32_t* slots_dev = nullptr, int32_t slot_host = 0,
+                            int32_t block_size = kernels::kDflashBlockSize);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);
@@ -149,11 +161,12 @@ private:
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;
-    cudaEvent_t bg_fork_  = nullptr;
-    cudaEvent_t bg_join_  = nullptr;
-    bool bg_pending_      = false;
-    cudaEvent_t aux_fork_ = nullptr;
-    cudaEvent_t aux_join_ = nullptr;
+    cudaEvent_t bg_fork_     = nullptr;
+    cudaEvent_t bg_join_     = nullptr;
+    bool bg_pending_         = false;
+    cudaEvent_t aux_fork_    = nullptr;
+    cudaEvent_t aux_join_    = nullptr;
+    cudaEvent_t router_done_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
     std::function<void(int32_t, int32_t, const __nv_bfloat16*, int32_t, int32_t)> proj_in_hook_;
 };

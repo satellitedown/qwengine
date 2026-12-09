@@ -51,22 +51,36 @@ void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float
 //      K8V8 (516 B per token per KV head): K exactly as K8V4; V like K:
 //        v      uint8 E4M3 codes [pages][2][64][256]   of H·v
 //        v_scale FP16           [pages][2][64]        scale = fp16(absmax / 448) per (token, head)
+//      K4V4 (288 B per token per KV head; native Qwen4 QAT unrotated fp4_e4m3_block16):
+//        k       uint8 packed E2M1 [pages][2][64][128] of unrotated k (element 2j low nibble)
+//        k_scale uint8 E4M3        [pages][2][64][16]  per 16-element group, scale = absmax / 6
+//        v       uint8 packed E2M1 [pages][2][64][128] of unrotated v (element 2j low nibble)
+//        v_scale uint8 E4M3        [pages][2][64][16]  per 16-element group, scale = absmax / 6
 //      BF16 (validation option): k, v bf16 [pages][2][64][256]; k_scale = v_scale = nullptr.
 // ---------------------------------------------------------------------------------------------
-enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
+enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2, K4V4 = 3 };
 
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;
-    int32_t capacity_tokens = 0;  // multiple of 64
+    int32_t capacity_tokens = 0;  // multiple of 64 (total physical pool capacity in tokens)
     void* k = nullptr;
     void* v = nullptr;
     void* k_scale = nullptr;
     void* v_scale = nullptr;
 };
 
+// Optional logical-to-physical 64-token page table for paged multi-sequence QSA KV + indexer
+// block_keys. When `tables == nullptr`, all QSA kernels use the identity mapping (page = pos >> 6).
+struct QsaPageTable {
+    const std::int32_t* tables = nullptr;  // device [max_slots][stride]
+    std::int32_t stride        = 0;        // max logical pages per sequence
+    const std::int32_t* slots  = nullptr;  // device [B] active slot id (nullptr => slot 0)
+    std::int32_t width         = 0;        // tokens per batch item (0 => single seq, B = 1)
+};
+
 inline constexpr int32_t kQsaKvPageTokens = 64;
 
-// Bytes per token per layer (both KV heads): K8V4 804, K8V8 1032, BF16 2048.
+// Bytes per token per layer (both KV heads): K4V4 576, K8V4 804, K8V8 1032, BF16 2048.
 size_t qsa_kv_bytes_per_token(QsaKvFormat format);
 // Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
 size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);
@@ -84,14 +98,20 @@ std::array<QsaKvPlane, 4> qsa_kv_planes(QsaKvFormat format, int32_t capacity_tok
 // Writes token t's K/V at positions[t]. k: bf16 [T][2][256] (ld 512); v: bf16 rows with
 // v + t * v_ld + head * 256 (v_ld = 13312 to read in place from qkv).
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream);
+                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                   const QsaPageTable& pt = {});
 
-// Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 runs in one 20-CTA/token launch without
-// materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append using k_scratch).
+// Copies one physical 64-token KV page (all planes) + its 16 indexer block_keys from src_page
+// to dst_page (used for copy-on-write of a shared partial tail page).
+void qsa_kv_copy_page(const QsaKvCache& cache, __nv_bfloat16* block_keys, int32_t src_page,
+                      int32_t dst_page, cudaStream_t stream);
+
+// Fused Q/K RMSNorm + RoPE + paged KV append (K8V8 and K4V4 run in one 20-CTA/token launch
+// without materializing ws.k; K8V4/BF16 fall back to qsa_qk_norm_rope + qsa_kv_append).
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream);
+                                cudaStream_t stream, const QsaPageTable& pt = {});
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -120,7 +140,15 @@ size_t indexer_state_bytes(int32_t capacity_tokens);  // ring + block keys for c
 // plan's bound of 12 holds. Prefill batches (any T) are always fully committed.
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
-                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream);
+                     __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
+                     const QsaPageTable& pt = {});
+
+// Batched indexer_prepare for B concurrent sequences of uniform width W (tokens = B * W).
+// `rings` is BF16 [max_slots][16][128].
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions, int32_t batch,
+                             int32_t width, const float* q_norm, const float* k_norm,
+                             __nv_bfloat16* rings, __nv_bfloat16* block_keys,
+                             __nv_bfloat16* q_idx, const QsaPageTable& pt, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
@@ -140,7 +168,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks);
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream);
+                        int32_t* counts, cudaStream_t stream, const QsaPageTable& pt = {});
 
 // ---------------------------------------------------------------------------------------------
 // 5. Sparse attention.
@@ -162,6 +190,6 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, const QsaPageTable& pt = {});
 
 }  // namespace qwengine::kernels
