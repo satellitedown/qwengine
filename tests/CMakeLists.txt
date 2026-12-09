@@ -12,6 +12,7 @@ qwengine_internal_includes(test_ple_and_kernels)
 target_link_libraries(test_ple_and_kernels PRIVATE
   qwengine_kernels_ple
   qwengine_kernels_gr
+  qwengine_kernels_gdn
   qwengine_kernels_head
   qwengine_kernels_linear
   qwengine_io

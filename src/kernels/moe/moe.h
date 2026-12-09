@@ -82,6 +82,13 @@ struct MoePrefillWorkspace {
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
 MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens);
 
+void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
+                         std::int32_t router_ld, std::int32_t T, const Nvfp4Experts& experts,
+                         const MoePrefillWorkspace& ws, cudaStream_t stream);
+
+void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
+                         const MoePrefillWorkspace& ws, cudaStream_t stream);
+
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream);

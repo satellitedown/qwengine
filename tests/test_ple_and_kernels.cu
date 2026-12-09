@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "io/ple_store.h"
+#include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
@@ -386,6 +387,132 @@ void test_gr_norm_down_equivalence() {
     require(rel < 1e-2 && i_err < 1e-4, "gr_norm_down equivalence failed");
 }
 
+void test_gdn_deferred_fold_exactness() {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    constexpr int B = 4;
+    constexpr int W = 4;
+    constexpr int T = B * W;
+
+    DeviceBuffer d_pool_def(gdn_state_pool_bytes(B)), d_pool_ref(gdn_state_pool_bytes(B));
+    DeviceBuffer d_rec_def(gdn_records_bytes(B)), d_rec_ref(gdn_records_bytes(B));
+    d_pool_def.fill(0);
+    d_pool_ref.fill(0);
+    d_rec_def.fill(0);
+    d_rec_ref.fill(0);
+    GdnStatePool pool_def = gdn_state_pool_bind(d_pool_def.p, d_pool_def.bytes, B);
+    GdnStatePool pool_ref = gdn_state_pool_bind(d_pool_ref.p, d_pool_ref.bytes, B);
+    GdnRecords rec_def    = gdn_records_bind(d_rec_def.p, d_rec_def.bytes, B);
+    GdnRecords rec_ref    = gdn_records_bind(d_rec_ref.p, d_rec_ref.bytes, B);
+
+    std::vector<float> h_cw(dims::kGdnConvChannels * 4);
+    for (auto& x : h_cw) x = dist(rng);
+    DeviceBuffer d_cw(h_cw.size() * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(d_cw.p, h_cw.data(), d_cw.bytes, cudaMemcpyHostToDevice));
+
+    std::vector<float> h_ir(gdn_dims::kRecurrentLayerElems);
+    std::vector<__nv_bfloat16> h_ic(gdn_dims::kConvLayerElems);
+    for (int s = 0; s < B; ++s) {
+        for (auto& x : h_ir) x = dist(rng) * 0.2f;
+        for (auto& x : h_ic) x = __float2bfloat16(dist(rng));
+        CUDA_CHECK(cudaMemcpy(gdn_recurrent_state(pool_def, s, 0), h_ir.data(),
+                              h_ir.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(gdn_recurrent_state(pool_ref, s, 0), h_ir.data(),
+                              h_ir.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(gdn_conv_state(pool_def, s, 0), h_ic.data(),
+                              h_ic.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(gdn_conv_state(pool_ref, s, 0), h_ic.data(),
+                              h_ic.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    }
+
+    const int commits[3][B] = {{1, 2, 3, 4}, {4, 1, 2, 3}, {2, 4, 1, 3}};
+    const int slots[3][B]   = {{0, 1, 2, 3}, {3, 1, 0, 2}, {2, 3, 1, 0}};
+    std::vector<GdnPendingFold> h_pend(B, GdnPendingFold{0, 0});
+
+    for (int st = 0; st < 3; ++st) {
+        std::vector<__nv_bfloat16> h_qkvz(std::size_t(T) * dims::kGdnQkvzRows);
+        for (auto& x : h_qkvz) x = __float2bfloat16(dist(rng));
+        std::vector<float> h_g(std::size_t(T) * dims::kGdnValueHeads),
+            h_beta(std::size_t(T) * dims::kGdnValueHeads);
+        for (auto& x : h_g) x = -std::fabs(dist(rng)) - 0.05f;
+        for (auto& x : h_beta) x = 1.0f / (1.0f + std::exp(-dist(rng)));
+
+        DeviceBuffer d_qkvz(h_qkvz.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_g(h_g.size() * sizeof(float)), d_beta(h_beta.size() * sizeof(float));
+        DeviceBuffer d_cde(std::size_t(T) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
+        DeviceBuffer d_cre(std::size_t(T) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
+        DeviceBuffer d_ode(std::size_t(T) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
+        DeviceBuffer d_ore(std::size_t(T) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_qkvz.p, h_qkvz.data(), d_qkvz.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_g.p, h_g.data(), d_g.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_beta.p, h_beta.data(), d_beta.bytes, cudaMemcpyHostToDevice));
+
+        std::vector<GdnStepControl> ctrl(B);
+        for (int b = 0; b < B; ++b) ctrl[b] = {slots[st][b], slots[st][b], commits[st][b], 0};
+        DeviceBuffer d_ctrl(ctrl.size() * sizeof(GdnStepControl));
+        CUDA_CHECK(cudaMemcpy(d_ctrl.p, ctrl.data(), d_ctrl.bytes, cudaMemcpyHostToDevice));
+
+        gdn_conv_record(static_cast<const __nv_bfloat16*>(d_qkvz.p),
+                        static_cast<const float*>(d_cw.p), pool_def, 0,
+                        static_cast<const GdnStepControl*>(d_ctrl.p), rec_def, W,
+                        static_cast<__nv_bfloat16*>(d_cde.p), nullptr, B);
+        gdn_recurrent_record(static_cast<const __nv_bfloat16*>(d_cde.p),
+                             static_cast<const float*>(d_g.p), static_cast<const float*>(d_beta.p),
+                             pool_def, 0, static_cast<const GdnStepControl*>(d_ctrl.p), rec_def, W,
+                             static_cast<__nv_bfloat16*>(d_ode.p), nullptr, B);
+        for (int b = 0; b < B; ++b) {
+            const int sl = slots[st][b];
+            const int wb = (h_pend[sl].commit > 0) ? (h_pend[sl].bank ^ 1) : 0;
+            h_pend[sl]   = {commits[st][b], wb};
+        }
+        CUDA_CHECK(cudaMemcpy(rec_def.pending, h_pend.data(), B * sizeof(GdnPendingFold),
+                              cudaMemcpyHostToDevice));
+
+        gdn_conv_record(static_cast<const __nv_bfloat16*>(d_qkvz.p),
+                        static_cast<const float*>(d_cw.p), pool_ref, 0,
+                        static_cast<const GdnStepControl*>(d_ctrl.p), rec_ref, W,
+                        static_cast<__nv_bfloat16*>(d_cre.p), nullptr, B);
+        gdn_recurrent_record(static_cast<const __nv_bfloat16*>(d_cre.p),
+                             static_cast<const float*>(d_g.p), static_cast<const float*>(d_beta.p),
+                             pool_ref, 0, static_cast<const GdnStepControl*>(d_ctrl.p), rec_ref, W,
+                             static_cast<__nv_bfloat16*>(d_ore.p), nullptr, B);
+        gdn_fold(pool_ref, rec_ref, static_cast<const GdnStepControl*>(d_ctrl.p), W, nullptr, 0, 0,
+                 gdn_dims::kLayers, B);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> ode(std::size_t(T) * gdn_dims::kValueDim),
+            ore(std::size_t(T) * gdn_dims::kValueDim);
+        CUDA_CHECK(cudaMemcpy(ode.data(), d_ode.p, d_ode.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ore.data(), d_ore.p, d_ore.bytes, cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < ode.size(); ++i) {
+            require(ode[i] == ore[i], "deferred GDN core mismatch");
+        }
+    }
+
+    for (int s = 0; s < B; ++s) gdn_flush_pending(pool_def, rec_def, s, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> r1(h_ir.size()), r2(h_ir.size());
+    std::vector<uint16_t> c1(h_ic.size()), c2(h_ic.size());
+    for (int s = 0; s < B; ++s) {
+        CUDA_CHECK(cudaMemcpy(r1.data(), gdn_recurrent_state(pool_def, s, 0),
+                              r1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r2.data(), gdn_recurrent_state(pool_ref, s, 0),
+                              r2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < r1.size(); ++i) {
+            require(r1[i] == r2[i], "deferred GDN final recurrent state mismatch");
+        }
+        CUDA_CHECK(cudaMemcpy(c1.data(), gdn_conv_state(pool_def, s, 0),
+                              c1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(c2.data(), gdn_conv_state(pool_ref, s, 0),
+                              c2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < c1.size(); ++i) {
+            require(c1[i] == c2[i], "deferred GDN final conv state mismatch");
+        }
+    }
+    std::cout << "  gdn_deferred_fold + bf16x2 conv (3 steps bank 0/1 + flush): BIT-EXACT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -395,6 +522,7 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_gdn_deferred_fold_exactness();
     std::cout << "PASS\n";
     return 0;
 }

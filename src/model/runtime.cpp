@@ -355,6 +355,19 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                                  const PrefillHooks* hooks) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
+    if (p0 > 0) {
+        int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
+        if (loop_weights_.loaded()) {
+            core_gdn_lo = dims::gdn_index(loop_weights_.core_start());
+            core_gdn_hi = dims::gdn_index(loop_weights_.core_end());
+        }
+        for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+            const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
+            const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
+            kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo,
+                                       hi);
+        }
+    }
 
     auto* stage = static_cast<int32_t*>(input_staging_->data());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -446,6 +459,16 @@ std::size_t ModelRuntime::snapshot_bytes() const {
 
 void ModelRuntime::snapshot_to(void* host) const {
     auto* dst = static_cast<unsigned char*>(host);
+    int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
+    if (loop_weights_.loaded()) {
+        core_gdn_lo = dims::gdn_index(loop_weights_.core_start());
+        core_gdn_hi = dims::gdn_index(loop_weights_.core_end());
+    }
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
+        const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
+        kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo, hi);
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (const auto& r : state_->snapshot_regions()) {
         CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
@@ -468,6 +491,12 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
     const kernels::GdnStepControl control{0, 0, 0, 0};
     CUDA_CHECK(cudaMemcpyAsync(state_->gdn_control(), &control, sizeof(control),
                                cudaMemcpyHostToDevice, stream_));
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        if (state_->gdn_records(p).pending != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(state_->gdn_records(p).pending, 0,
+                                       sizeof(kernels::GdnPendingFold), stream_));
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     position_  = position;
     history_   = history;

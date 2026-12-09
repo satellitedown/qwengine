@@ -7,7 +7,9 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -86,12 +88,23 @@ __device__ __forceinline__ int swz(int row, int chunk) {
     return row * (Chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
-int moe_tile_rows(int T) { return T <= 512 ? 32 : 128; }
+int moe_tile_rows(int T) {
+    if (T <= 32) return 8;
+    if (T <= 64) return 16;
+    if (T <= 128) return 32;
+    return T <= 512 ? 32 : 128;
+}
 
-int moe_max_tiles_for(int T, int tr) { return kExperts + (T * kTopK) / tr; }
+int moe_max_tiles_for(int T, int tr) {
+    const int pairs = T * kTopK;
+    return std::min(kExperts, pairs) + pairs / tr;
+}
 
 int moe_tiles_capacity(int max_T) {
-    return std::max(moe_max_tiles_for(std::min(max_T, 512), 32), moe_max_tiles_for(max_T, 128));
+    return std::max({moe_max_tiles_for(std::min(max_T, 32), 8),
+                     moe_max_tiles_for(std::min(max_T, 128), 16),
+                     moe_max_tiles_for(std::min(max_T, 512), 32),
+                     moe_max_tiles_for(max_T, 128)});
 }
 
 // ------------------------------------------------------------------------------------- router
@@ -174,28 +187,68 @@ __global__ void prefill_topk_kernel(const float* __restrict__ logits, int ld, in
 
 __global__ void __launch_bounds__(1024)
 prefill_route_kernel(const int* __restrict__ idx, int T, int TR, MoePrefillWorkspace w) {
-    __shared__ int offs[kExperts], tile0[kExperts + 1], cursor[kExperts];
+    pdl_trigger();
+    __shared__ int offs[kExperts], cursor[kExperts];
+    __shared__ int warp_c[8], warp_t[8], warp_c_off[8], warp_t_off[8];
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        int o = 0, tl = 0;
-        for (int e = 0; e < kExperts; ++e) {
-            const int c = w.counts[e];
-            offs[e] = o;
-            tile0[e] = tl;
-            o += c;
-            tl += (c + TR - 1) / TR;
+
+    // Parallel 256-thread prefix sum over expert counts and tile counts (8 warps x 32 lanes).
+    int my_c = 0, my_t = 0, c_inc = 0, t_inc = 0;
+    if (tid < kExperts) {
+        my_c  = w.counts[tid];
+        my_t  = (my_c + TR - 1) / TR;
+        c_inc = my_c;
+        t_inc = my_t;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int nc = __shfl_up_sync(0xffffffffu, c_inc, d);
+            const int nt = __shfl_up_sync(0xffffffffu, t_inc, d);
+            if (lane >= d) {
+                c_inc += nc;
+                t_inc += nt;
+            }
         }
-        tile0[kExperts] = tl;
-        *w.tiles_n = tl;
+        if (lane == 31) {
+            warp_c[warp] = c_inc;
+            warp_t[warp] = t_inc;
+        }
+        cursor[tid] = 0;
     }
-    if (tid < kExperts) cursor[tid] = 0;
+    __syncthreads();
+    if (tid < 32) {
+        int wc = (tid < 8) ? warp_c[tid] : 0;
+        int wt = (tid < 8) ? warp_t[tid] : 0;
+        int wc_inc = wc, wt_inc = wt;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const int nwc = __shfl_up_sync(0xffffffffu, wc_inc, d);
+            const int nwt = __shfl_up_sync(0xffffffffu, wt_inc, d);
+            if (tid >= d) {
+                wc_inc += nwc;
+                wt_inc += nwt;
+            }
+        }
+        if (tid < 8) {
+            warp_c_off[tid] = wc_inc - wc;
+            warp_t_off[tid] = wt_inc - wt;
+            if (tid == 7) {
+                *w.tiles_n = wt_inc;
+            }
+        }
+    }
     __syncthreads();
     if (tid < kExperts) {
-        const int c = w.counts[tid];
-        for (int i = 0; i * TR < c; ++i) {
-            w.tiles[tile0[tid] + i] = make_int4(tid, offs[tid] + i * TR, min(TR, c - i * TR), 0);
+        const int warp = tid >> 5;
+        const int o    = warp_c_off[warp] + (c_inc - my_c);
+        const int tl   = warp_t_off[warp] + (t_inc - my_t);
+        offs[tid]      = o;
+        for (int i = 0; i * TR < my_c; ++i) {
+            w.tiles[tl + i] = make_int4(tid, o + i * TR, min(TR, my_c - i * TR), 0);
         }
     }
+    __syncthreads();
     for (int p = tid; p < T * kTopK; p += static_cast<int>(blockDim.x)) {
         const int e = idx[p];
         const int pos = offs[e] + atomicAdd(&cursor[e], 1);
@@ -229,10 +282,11 @@ struct Cfg {
     static constexpr int WK = 128;
     static constexpr int R = WK / BK;   // 2
     static constexpr int KC = K / WK;   // 16 (Up) or 4 (Down)
-    static constexpr int WS = TM <= 32 ? 6 : 3;
+    static constexpr bool SWIZZLE_W = (TM == 16);
+    static constexpr int WS = (TM == 32) ? 6 : 3;
     static_assert(R * (WS - 1) >= AS);
-    static constexpr int WCODE = WK / 2;       // 64
-    static constexpr int WSTRIDE = WCODE + 16; // 80
+    static constexpr int WCODE = WK / 2;                          // 64
+    static constexpr int WSTRIDE = SWIZZLE_W ? WCODE : WCODE + 16;  // 64 (2 CTAs/SM) or 80
     static constexpr int W_BYTES = TN * WSTRIDE;
     static constexpr int A_BYTES = TM * BK * 2;
     static constexpr int SC_BYTES = TN * SCALE_ROW;
@@ -274,7 +328,7 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
 }
 
 template <Mode MODE, int K, int TM>
-__global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
+__global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmArgs g) {
     constexpr int KS = K / BK;
     constexpr int NE = MODE == Mode::Up ? 2 * kInter : kHidden;
     using C = Cfg<K, TM>;
@@ -294,9 +348,10 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     const std::uint8_t* scale_tile =
         g.scales + (static_cast<std::int64_t>(e) * NE + n0) * C::SCALE_ROW;
 
-    const std::uint16_t* arow[TM / 32];
+    constexpr int kLoadA = (TM + 31) / 32;
+    const std::uint16_t* arow[kLoadA];
 #pragma unroll
-    for (int i = 0; i < TM / 32; ++i) {
+    for (int i = 0; i < kLoadA; ++i) {
         const int r = (tid >> 3) + 32 * i;
         const int rr = r < n ? r : 0;
         if constexpr (MODE == Mode::Up) {
@@ -309,9 +364,11 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     auto load_a = [&](int ks) {
         std::uint16_t* A = reinterpret_cast<std::uint16_t*>(a_smem + (ks % AS) * C::A_BYTES);
 #pragma unroll
-        for (int i = 0; i < TM / 32; ++i) {
+        for (int i = 0; i < kLoadA; ++i) {
             const int r = (tid >> 3) + 32 * i, c = tid & 7;
-            cp_async16(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8, r < n ? 16 : 0);
+            if (TM >= 32 || r < TM) {
+                cp_async16(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8, r < n ? 16 : 0);
+            }
         }
     };
     auto load_w = [&](int chunk) {
@@ -320,7 +377,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
         for (int i = 0; i < TN * CPR / NT; ++i) {
             const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
-            cp_async16(ws + row * C::WSTRIDE + ch * 16,
+            const int sw_ch = C::SWIZZLE_W ? (ch ^ (row & 3)) : ch;
+            cp_async16(ws + row * C::WSTRIDE + sw_ch * 16,
                        code_tile + static_cast<std::int64_t>(row) * C::CODE_ROW + chunk * C::WCODE +
                            ch * 16);
         }
@@ -375,7 +433,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         for (int nt = 0; nt < 2; ++nt) {
             const int row = warp * 16 + nt * 8 + (lane >> 2);
             const __nv_bfloat162 s = sc[nt][kk];
-            const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+            const int w_off = C::SWIZZLE_W ? ((((kc >> 5) ^ (row & 3)) << 4) + ((kc >> 1) & 8))
+                                           : (kc / 2);
+            const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + w_off);
             const std::uint32_t h0 = bf16x2_from_e2m1x2((wd.x >> (8 * c)) & 0xffu);
             const std::uint32_t h1 = bf16x2_from_e2m1x2((wd.y >> (8 * c)) & 0xffu);
             const __nv_bfloat162 p0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h0), s);
@@ -465,17 +525,321 @@ void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ------------------------------------------------------------------ grouped TM=8 register-direct
+// For batched decode/verify (T <= 64), >99.9% of active experts have <= 8 tokens.
+// Direct-to-register NVFP4 decode + mma.m16n8k16 with Evict::first L2 streaming + 6 CTAs/SM
+// matches moe_decode's HBM efficiency without SMEM weight staging or L2 cache thrashing.
+
+__device__ __forceinline__ uint4 g8_ld_stream_u4(const void* p, std::uint64_t pol) {
+    uint4 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ std::uint16_t g8_ld_scale2(const void* p, std::uint64_t pol) {
+    std::uint16_t v;
+    asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ void g8_decode_nvfp4(uint4 q, std::uint16_t s, std::uint32_t (&o)[16]) {
+    std::uint32_t s2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(s));
+    const float2 sf          = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
+    const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
+    const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        std::uint32_t h[4];
+        asm("{\n"
+            ".reg .b8 b0, b1, b2, b3;\n"
+            "mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+            "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+            "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
+            "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
+            "}"
+            : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+            : "r"(words[w]));
+        const __nv_bfloat162 sc = w < 2 ? slo : shi;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const __nv_bfloat162 cs = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h[b]), sc);
+            o[4 * w + b]            = *reinterpret_cast<const std::uint32_t*>(&cs);
+        }
+    }
+}
+
+__device__ __forceinline__ void g8_mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
+                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                            std::uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+struct G8WFrag {
+    uint4 q0, q1;
+    std::uint16_t s0, s1;
+};
+
+template <int K>
+__device__ __forceinline__ void g8_load_w(G8WFrag& f, const std::uint8_t* codes,
+                                          const std::uint8_t* scales, int c, std::uint64_t pol) {
+    constexpr int CB = K / 2;
+    constexpr int SB = K / 16;
+    f.q0             = g8_ld_stream_u4(codes + 16 * c, pol);
+    f.s0             = g8_ld_scale2(scales + 2 * c, pol);
+    f.q1             = g8_ld_stream_u4(codes + 8 * CB + 16 * c, pol);
+    f.s1             = g8_ld_scale2(scales + 8 * SB + 2 * c, pol);
+}
+
+__device__ __forceinline__ void g8_load_x(const __nv_bfloat16* xrow, int c, std::uint32_t (&xv)[16]) {
+    if (xrow) {
+        const std::uint8_t* xp = reinterpret_cast<const std::uint8_t*>(xrow + 32 * c);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const uint4 xq = *reinterpret_cast<const uint4*>(xp + 16 * v);
+            xv[4 * v + 0]  = xq.x;
+            xv[4 * v + 1]  = xq.y;
+            xv[4 * v + 2]  = xq.z;
+            xv[4 * v + 3]  = xq.w;
+        }
+    } else {
+#pragma unroll
+        for (int v = 0; v < 16; ++v) xv[v] = 0u;
+    }
+}
+
+template <int kChunks>
+__global__ void __launch_bounds__(128, kChunks <= 2 ? 6 : 4)
+moe_grouped_up_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ w13,
+                      const std::uint8_t* __restrict__ w13_scale,
+                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
+                      MoePrefillWorkspace ws) {
+    constexpr int K      = kHidden;     // 2048
+    constexpr int R      = 2 * kInter;  // 1024
+    constexpr int CB     = K / 2;
+    constexpr int SB     = K / 16;
+    constexpr int kWarps = 4;
+    constexpr int kIters = (K / 128) / kWarps;  // 4
+    __shared__ float red[kWarps][32][4];
+
+    pdl_wait();
+    pdl_trigger();
+    const int tile_idx = static_cast<int>(blockIdx.y);
+    if (tile_idx >= *pdl_coherent(ws.tiles_n)) return;
+    const int4 tile = pdl_coherent(ws.tiles)[tile_idx];
+    const int e = tile.x, pb = tile.y, n = tile.z;
+
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int g      = lane >> 2;
+    const int t      = lane & 3;
+    const int tile_n = static_cast<int>(blockIdx.x);
+
+    const std::size_t row = static_cast<std::size_t>(e) * R + tile_n * 16 + g;
+    const __nv_bfloat16* xrows[kChunks];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) {
+        const int r = ch * 8 + g;
+        xrows[ch] =
+            (r < n) ? (x + static_cast<std::size_t>(pdl_coherent(ws.pair_token)[pb + r]) * K)
+                    : nullptr;
+    }
+    const std::uint64_t wpol  = l2::policy<l2::Evict::first>();
+    const std::uint8_t* wrow  = w13 + row * CB;
+    const std::uint8_t* wsrow = w13_scale + row * SB;
+
+    G8WFrag nxt;
+    g8_load_w<K>(nxt, wrow, wsrow, 4 * warp + t, wpol);
+    float d[kChunks][4];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) d[ch][0] = d[ch][1] = d[ch][2] = d[ch][3] = 0.f;
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int c      = 4 * (warp + it * kWarps) + t;
+        const G8WFrag cw = nxt;
+        if (it + 1 < kIters) {
+            g8_load_w<K>(nxt, wrow, wsrow, 4 * (warp + (it + 1) * kWarps) + t, wpol);
+        }
+        std::uint32_t a[16], b[16];
+        g8_decode_nvfp4(cw.q0, cw.s0, a);
+        g8_decode_nvfp4(cw.q1, cw.s1, b);
+#pragma unroll
+        for (int ch = 0; ch < kChunks; ++ch) {
+            if (ch == 0 || ch * 8 < n) {
+                std::uint32_t xv[16];
+                g8_load_x(xrows[ch], c, xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
+                                xv[2 * i + 1]);
+                }
+            }
+        }
+    }
+
+    const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) {
+        if (ch > 0 && ch * 8 >= n) break;
+        if (ch > 0) __syncthreads();
+#pragma unroll
+        for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[ch][v];
+        __syncthreads();
+        if (warp == 0) {
+            float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int ww = 0; ww < kWarps; ++ww)
+#pragma unroll
+                for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) s[v] *= factor;
+            const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
+            const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
+            const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
+            const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
+            if ((g & 1) == 0) {
+                const int p0 = tile_n * 8 + (g >> 1);
+                const int p1 = p0 + 4;
+                const int n0 = ch * 8 + 2 * t;
+                const int n1 = n0 + 1;
+                if (n0 < n) {
+                    ws.act[static_cast<std::size_t>(pb + n0) * kInter + p0] =
+                        __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
+                    ws.act[static_cast<std::size_t>(pb + n0) * kInter + p1] =
+                        __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
+                }
+                if (n1 < n) {
+                    ws.act[static_cast<std::size_t>(pb + n1) * kInter + p0] =
+                        __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
+                    ws.act[static_cast<std::size_t>(pb + n1) * kInter + p1] =
+                        __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
+                }
+            }
+        }
+    }
+}
+
+template <int kChunks>
+__global__ void __launch_bounds__(128, kChunks <= 2 ? 6 : 4)
+moe_grouped_down_kernel(const std::uint8_t* __restrict__ w2,
+                        const std::uint8_t* __restrict__ w2_scale,
+                        const float* __restrict__ w2_factor, MoePrefillWorkspace ws) {
+    constexpr int K      = kInter;   // 512
+    constexpr int R      = kHidden;  // 2048
+    constexpr int CB     = K / 2;    // 256
+    constexpr int SB     = K / 16;   // 32
+    constexpr int kKW    = 2;
+    constexpr int kIters = (K / 128) / kKW;  // 2
+    __shared__ float red[2][kKW][32][4];
+
+    pdl_wait();
+    pdl_trigger();
+    const int tile_idx = static_cast<int>(blockIdx.y);
+    if (tile_idx >= *pdl_coherent(ws.tiles_n)) return;
+    const int4 tile = pdl_coherent(ws.tiles)[tile_idx];
+    const int e = tile.x, pb = tile.y, n = tile.z;
+
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int rg     = warp >> 1;  // 0 or 1 (16 rows each -> 32 rows/CTA)
+    const int kw     = warp & 1;   // 0 or 1 (2 K-warps x 2 iters = 512 K)
+    const int g      = lane >> 2;
+    const int t      = lane & 3;
+    const int r0_out = static_cast<int>(blockIdx.x) * 32 + rg * 16 + g;
+    const int r1_out = r0_out + 8;
+
+    const std::size_t row = static_cast<std::size_t>(e) * R + r0_out;
+    const __nv_bfloat16* xrows[kChunks];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) {
+        const int r = ch * 8 + g;
+        xrows[ch] =
+            (r < n) ? (pdl_coherent(ws.act) + static_cast<std::size_t>(pb + r) * K) : nullptr;
+    }
+    const std::uint64_t wpol  = l2::policy<l2::Evict::first>();
+    const std::uint8_t* wrow  = w2 + row * CB;
+    const std::uint8_t* wsrow = w2_scale + row * SB;
+
+    G8WFrag nxt;
+    g8_load_w<K>(nxt, wrow, wsrow, 4 * kw + t, wpol);
+    float d[kChunks][4];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) d[ch][0] = d[ch][1] = d[ch][2] = d[ch][3] = 0.f;
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        const int c      = 4 * (kw + it * kKW) + t;
+        const G8WFrag cw = nxt;
+        if (it + 1 < kIters) {
+            g8_load_w<K>(nxt, wrow, wsrow, 4 * (kw + (it + 1) * kKW) + t, wpol);
+        }
+        std::uint32_t a[16], b[16];
+        g8_decode_nvfp4(cw.q0, cw.s0, a);
+        g8_decode_nvfp4(cw.q1, cw.s1, b);
+#pragma unroll
+        for (int ch = 0; ch < kChunks; ++ch) {
+            if (ch == 0 || ch * 8 < n) {
+                std::uint32_t xv[16];
+                g8_load_x(xrows[ch], c, xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
+                                xv[2 * i + 1]);
+                }
+            }
+        }
+    }
+
+    const float wf = w2_factor[e];
+#pragma unroll
+    for (int ch = 0; ch < kChunks; ++ch) {
+        if (ch > 0 && ch * 8 >= n) break;
+        if (ch > 0) __syncthreads();
+#pragma unroll
+        for (int v = 0; v < 4; ++v) red[rg][kw][lane][v] = d[ch][v];
+        __syncthreads();
+        if (kw == 0) {
+            const float s0 = (red[rg][0][lane][0] + red[rg][1][lane][0]) * wf;
+            const float s1 = (red[rg][0][lane][1] + red[rg][1][lane][1]) * wf;
+            const float s2 = (red[rg][0][lane][2] + red[rg][1][lane][2]) * wf;
+            const float s3 = (red[rg][0][lane][3] + red[rg][1][lane][3]) * wf;
+            const int n0   = ch * 8 + 2 * t;
+            const int n1   = n0 + 1;
+            if (n0 < n) {
+                const int dst = ws.pair_dst[pb + n0];
+                ws.down[static_cast<std::size_t>(dst) * kHidden + r0_out] = __float2bfloat16_rn(s0);
+                ws.down[static_cast<std::size_t>(dst) * kHidden + r1_out] = __float2bfloat16_rn(s2);
+            }
+            if (n1 < n) {
+                const int dst = ws.pair_dst[pb + n1];
+                ws.down[static_cast<std::size_t>(dst) * kHidden + r0_out] = __float2bfloat16_rn(s1);
+                ws.down[static_cast<std::size_t>(dst) * kHidden + r1_out] = __float2bfloat16_rn(s3);
+            }
+        }
+    }
+}
+
 // Combine: sum_{k=0..7} wts[t,k] * down[t,k] + y_shared[t] -> 4-stream GR write into X.
 __global__ void __launch_bounds__(kHidden / 4)
 prefill_combine_gr_kernel(const uint2* __restrict__ down, const float* __restrict__ wts,
                           const float* __restrict__ y_shared, const float* __restrict__ inj,
                           float* __restrict__ X) {
+    pdl_wait();
     const int t = static_cast<int>(blockIdx.x);
     const int c = static_cast<int>(threadIdx.x);  // 0..511, owns channels 4c..4c+3
+    const uint2* down_c = pdl_coherent(down);
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const uint2 d = down[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 4) + c];
+        const uint2 d = down_c[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 4) + c];
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
@@ -550,9 +914,9 @@ MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_toke
     return ws;
 }
 
-void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
-                 std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
-                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream) {
+void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
+                         std::int32_t router_ld, std::int32_t T, const Nvfp4Experts& experts,
+                         const MoePrefillWorkspace& ws, cudaStream_t stream) {
     if (T <= 0) return;
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
@@ -560,8 +924,45 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     CUDA_CHECK(cudaGetLastError());
     const int tm = moe_tile_rows(T);
     const int max_tiles = moe_max_tiles_for(T, tm);
-    prefill_route_kernel<<<1, 1024, 0, stream>>>(ws.idx, T, tm, ws);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(prefill_route_kernel, dim3(1), dim3(1024), 0, stream, ws.idx, T, tm, ws));
+
+    if (T <= 128) {
+        if (tm == 8) {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<1>,
+                                  dim3(static_cast<unsigned>(2 * kInter / 16),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, x, experts.w13, experts.w13_scale,
+                                  experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<1>,
+                                  dim3(static_cast<unsigned>(kHidden / 32),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, experts.w2, experts.w2_scale,
+                                  experts.w2_factor, ws));
+        } else if (tm == 16) {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<2>,
+                                  dim3(static_cast<unsigned>(2 * kInter / 16),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, x, experts.w13, experts.w13_scale,
+                                  experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<2>,
+                                  dim3(static_cast<unsigned>(kHidden / 32),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, experts.w2, experts.w2_scale,
+                                  experts.w2_factor, ws));
+        } else {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<4>,
+                                  dim3(static_cast<unsigned>(2 * kInter / 16),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, x, experts.w13, experts.w13_scale,
+                                  experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<4>,
+                                  dim3(static_cast<unsigned>(kHidden / 32),
+                                       static_cast<unsigned>(max_tiles)),
+                                  dim3(128), 0, stream, experts.w2, experts.w2_scale,
+                                  experts.w2_factor, ws));
+        }
+        return;
+    }
 
     GemmArgs up_args;
     up_args.codes = experts.w13;
@@ -590,10 +991,22 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
     } else {
         launch_wgemm<Mode::Down, kInter, 128>(dn_args, (kHidden / TN) * max_tiles, stream);
     }
+}
 
-    prefill_combine_gr_kernel<<<T, kHidden / 4, 0, stream>>>(
-        reinterpret_cast<const uint2*>(ws.down), ws.wts, y_shared, inj, X);
-    CUDA_CHECK(cudaGetLastError());
+void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
+                         const MoePrefillWorkspace& ws, cudaStream_t stream) {
+    if (T <= 0) return;
+    CUDA_CHECK(pdl_launch(prefill_combine_gr_kernel, dim3(static_cast<unsigned>(T)),
+                          dim3(kHidden / 4), 0, stream, reinterpret_cast<const uint2*>(ws.down),
+                          ws.wts, y_shared, inj, X));
+}
+
+void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
+                 std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
+                 const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream) {
+    if (T <= 0) return;
+    moe_prefill_experts(x, router_logits, router_ld, T, experts, ws, stream);
+    moe_prefill_combine(T, y_shared, inj, X, ws, stream);
 }
 
 }  // namespace qwengine::kernels

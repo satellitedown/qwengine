@@ -40,20 +40,25 @@ struct RecordLayout {
     gdn::LayoutRegion key;
     gdn::LayoutRegion value;
     gdn::LayoutRegion gate;
+    gdn::LayoutRegion pending;
     std::size_t total = 0;
 };
 
-RecordLayout plan_records() {
-    constexpr std::size_t columns = static_cast<std::size_t>(kLayers) * kMaxRecordWidth;
+RecordLayout plan_records(std::int32_t slots) {
+    if (slots <= 0) { throw std::invalid_argument("GDN records: slot count must be positive"); }
+    const std::size_t columns =
+        static_cast<std::size_t>(slots) * static_cast<std::size_t>(kLayers) * kMaxRecordWidth;
     gdn::LayoutBuilder builder;
     RecordLayout layout;
-    layout.conv  = builder.add(columns * kConvChannels * sizeof(__nv_bfloat16), kAlign,
-                               "GDN conv records");
-    layout.key   = builder.add(columns * kKeyDim * sizeof(__nv_bfloat16), kAlign, "GDN key records");
-    layout.value = builder.add(columns * kValueDim * sizeof(__nv_bfloat16), kAlign,
-                               "GDN value records");
-    layout.gate  = builder.add(columns * kValueHeads * 2 * sizeof(float), kAlign, "GDN gate records");
-    layout.total = builder.finish(kAlign, "GDN records");
+    layout.conv    = builder.add(columns * kConvChannels * sizeof(__nv_bfloat16), kAlign,
+                                 "GDN conv records");
+    layout.key     = builder.add(columns * kKeyDim * sizeof(__nv_bfloat16), kAlign, "GDN key records");
+    layout.value   = builder.add(columns * kValueDim * sizeof(__nv_bfloat16), kAlign,
+                                 "GDN value records");
+    layout.gate    = builder.add(columns * kValueHeads * 2 * sizeof(float), kAlign, "GDN gate records");
+    layout.pending = builder.add(static_cast<std::size_t>(slots) * sizeof(GdnPendingFold), kAlign,
+                                 "GDN pending fold state");
+    layout.total   = builder.finish(kAlign, "GDN records");
     return layout;
 }
 
@@ -97,15 +102,17 @@ __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::
                kConvLayerElems;
 }
 
-std::size_t gdn_records_bytes() { return plan_records().total; }
+std::size_t gdn_records_bytes(std::int32_t slots) { return plan_records(slots).total; }
 
-GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes) {
-    const RecordLayout layout = plan_records();
+GdnRecords gdn_records_bind(void* backing, std::size_t backing_bytes, std::int32_t slots) {
+    const RecordLayout layout = plan_records(slots);
     GdnRecords records;
-    records.conv  = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
-    records.key   = static_cast<__nv_bfloat16*>(layout.key.bind(backing, backing_bytes));
-    records.value = static_cast<__nv_bfloat16*>(layout.value.bind(backing, backing_bytes));
-    records.gate  = static_cast<float*>(layout.gate.bind(backing, backing_bytes));
+    records.conv    = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
+    records.key     = static_cast<__nv_bfloat16*>(layout.key.bind(backing, backing_bytes));
+    records.value   = static_cast<__nv_bfloat16*>(layout.value.bind(backing, backing_bytes));
+    records.gate    = static_cast<float*>(layout.gate.bind(backing, backing_bytes));
+    records.pending = static_cast<GdnPendingFold*>(layout.pending.bind(backing, backing_bytes));
+    records.slots   = slots;
     return records;
 }
 

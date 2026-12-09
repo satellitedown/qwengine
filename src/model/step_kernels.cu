@@ -59,6 +59,19 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
   if (j == 0) scratch->bridge_pos = in->positions[0] + A;
 }
 
+__global__ void record_gdn_pending_kernel(const StepOutDev* out,
+                                          kernels::GdnPendingFold* pending) {
+  const int32_t prev_commit = pending[0].commit;
+  const int32_t prev_bank   = pending[0].bank;
+  const int32_t write_bank  = (prev_commit > 0) ? (prev_bank ^ 1) : 0;
+  pending[0].commit         = out->licensed_count;
+  pending[0].bank           = write_bank;
+}
+
+__global__ void clear_gdn_pending_kernel(kernels::GdnPendingFold* pending) {
+  pending[0] = {0, 0};
+}
+
 __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, float* dst) {
   const int32_t A = out->accepted;
   const float4* s = reinterpret_cast<const float4*>(src + std::size_t(A) * dims::kStreamHidden);
@@ -498,6 +511,19 @@ void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStr
 
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s) {
   set_commit_kernel<<<1, 32, 0, s>>>(out, control);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
+                             cudaStream_t s) {
+  if (pending == nullptr) return;
+  record_gdn_pending_kernel<<<1, 1, 0, s>>>(out, pending);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_clear_gdn_pending(kernels::GdnPendingFold* pending, cudaStream_t s) {
+  if (pending == nullptr) return;
+  clear_gdn_pending_kernel<<<1, 1, 0, s>>>(pending);
   CUDA_CHECK(cudaGetLastError());
 }
 
