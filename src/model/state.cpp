@@ -31,6 +31,8 @@ struct Layout {
   std::size_t gdn_control = 0;
   std::vector<std::size_t> kv, indexer;
   std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
+  std::size_t dmtp_ring = 0, dmtp_ring_bytes = 0, dmtp_full_k = 0, dmtp_full_v = 0, dmtp_full_bytes = 0;
+  std::size_t dmtp_full_scales = 0, dmtp_full_scale_bytes = 0;
   std::size_t gdn_pool_bytes = 0, gdn_rec_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
 };
 
@@ -86,6 +88,21 @@ Layout layout(const StateOptions& o) {
     l.dflash_ring_bytes = std::size_t(kernels::kDflashLayers) * 2 * layer_kv_bytes;
     off = align_up(off + l.dflash_ring_bytes);
   }
+  if (o.has_dmtp) {
+    constexpr std::size_t row = std::size_t(kernels::kDmtpKvDim) * sizeof(__nv_bfloat16);  // 1 KiB
+    l.dmtp_ring = off;
+    l.dmtp_ring_bytes = std::size_t(kernels::kDmtpLayers - 1) * 2 * kernels::kDmtpRing * row;
+    off = align_up(off + l.dmtp_ring_bytes);
+    // Position-addressed full-attention planes last, so position_regions stays in address order.
+    // FP8: one E4M3 byte per element, plus FP32 scales [cap][4] (k0 k1 v0 v1).
+    l.dmtp_full_bytes = std::size_t(cap) * (o.dmtp_fp8 ? std::size_t(kernels::kDmtpKvDim) : row);
+    l.dmtp_full_k = off; off = align_up(off + l.dmtp_full_bytes);
+    l.dmtp_full_v = off; off = align_up(off + l.dmtp_full_bytes);
+    if (o.dmtp_fp8) {
+      l.dmtp_full_scale_bytes = std::size_t(cap) * 4 * sizeof(float);
+      l.dmtp_full_scales = off; off = align_up(off + l.dmtp_full_scale_bytes);
+    }
+  }
   l.total = off;
   return l;
 }
@@ -105,6 +122,12 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
     // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring.
     const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
     regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(cap)});
+  }
+  if (options.has_dmtp) {
+    const std::size_t per_token = l.dmtp_full_bytes / std::size_t(cap);
+    regions.push_back({l.dmtp_full_k, l.dmtp_full_bytes, per_token});
+    regions.push_back({l.dmtp_full_v, l.dmtp_full_bytes, per_token});
+    if (options.dmtp_fp8) regions.push_back({l.dmtp_full_scales, l.dmtp_full_scale_bytes, 4 * sizeof(float)});
   }
   return regions;
 }
@@ -160,6 +183,21 @@ ModelState::ModelState(const StateOptions& options, void* memory)
       p += elems;
     }
   }
+  if (options.has_dmtp) {
+    dmtp_ring_base_ = base + l.dmtp_ring;
+    dmtp_ring_bytes_ = l.dmtp_ring_bytes;
+    const std::size_t elems = std::size_t(kernels::kDmtpRing) * kernels::kDmtpKvDim;
+    auto* p = reinterpret_cast<__nv_bfloat16*>(dmtp_ring_base_);
+    for (int i = 0; i + 1 < kernels::kDmtpLayers; ++i) {
+      dmtp_k_[std::size_t(i)] = p;
+      p += elems;
+      dmtp_v_[std::size_t(i)] = p;
+      p += elems;
+    }
+    dmtp_k_[kernels::kDmtpLayers - 1] = reinterpret_cast<__nv_bfloat16*>(base + l.dmtp_full_k);
+    dmtp_v_[kernels::kDmtpLayers - 1] = reinterpret_cast<__nv_bfloat16*>(base + l.dmtp_full_v);
+    if (options.dmtp_fp8) dmtp_full_scales_ = reinterpret_cast<float*>(base + l.dmtp_full_scales);
+  }
 }
 
 void ModelState::reset(cudaStream_t stream) {
@@ -205,6 +243,9 @@ std::vector<ModelState::Region> ModelState::snapshot_regions() const {
   }
   if (options_.has_dflash && dflash_ring_bytes_ > 0) {
     r.push_back({dflash_ring_base_, dflash_ring_bytes_});
+  }
+  if (options_.has_dmtp && dmtp_ring_bytes_ > 0) {
+    r.push_back({dmtp_ring_base_, dmtp_ring_bytes_});
   }
   return r;
 }

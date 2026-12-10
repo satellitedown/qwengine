@@ -163,6 +163,9 @@ const std::array kEntries{
               launch_epilogue<LinearEpilogue::SwiGlu>},
     Bf16Entry{2048, 6144, S, launch_gemv<2, 2, 2, S>, nullptr},
     Bf16Entry{2048, 10240, S, launch_gemv<2, 2, 2, S>, nullptr},
+    // DMTP T1 conditioner (rank-256 down / up of the MTP head hidden).
+    Bf16Entry{256, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
+    Bf16Entry{2048, 256, S, launch_gemv<2, 4, 1, S>, nullptr},
     // Recurrent-depth loop bridge projections (WorkspaceEntry & CrossPassMixer, rank 64/128/256).
     Bf16Entry{64, 16384, S, launch_gemv<1, 1, 8, S>, nullptr},
     Bf16Entry{64, 8192, S, launch_gemv<1, 1, 8, S>, nullptr},

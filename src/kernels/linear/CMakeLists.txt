@@ -20,6 +20,9 @@ add_library(qwengine_kernels_linear STATIC
   fp8/shapes/n12288_k2048_swiglu.cu
   fp8/shapes/n2048_k6144.cu
   fp8/shapes/n2048_k10240.cu
+  fp8/shapes/n1024_k2048_store.cu
+  fp8/shapes/n2048_k4096_store.cu
+  fp8/shapes/n2048_k512_store.cu
 )
 qwengine_cuda_target(qwengine_kernels_linear)
 qwengine_internal_includes(qwengine_kernels_linear)

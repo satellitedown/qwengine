@@ -21,6 +21,7 @@ struct WorkspaceOptions {
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
+  bool has_dmtp = false;       // DMTP scratch (also carves the DFlash2 block, taps for all rows)
   bool has_loop = false;       // allocate recurrent-depth loop buffers
   int32_t loop_rank = 128;     // max(entry_rank, mixer_rank)
 };
@@ -108,6 +109,29 @@ struct Workspace {
   int32_t* dflash_supp_ids = nullptr;         // [512] out-of-draft-vocab recently-used token ids
   int32_t* dflash_supp_count = nullptr;       // [1] active supplement count (<= 512)
   float* dflash_supp_logits = nullptr;        // [7][512] supplement logits
+
+  // DMTP (options.has_dmtp). Reuses dflash_feat (taps, all rows), dflash_ctx (fc output),
+  // dflash_conv_proj / conv_in / sub_out and dflash_topk_ws.
+  __nv_bfloat16* dmtp_ctx_n = nullptr;   // [max_tokens][2048] hidden_norm(fc(feat))
+  __nv_bfloat16* dmtp_ctx_kv = nullptr;  // [max_tokens][1024] K | V of one layer
+  float* dmtp_S = nullptr;               // [8][4][2048] FP32 hyper-connection streams
+  __nv_bfloat16* dmtp_m = nullptr;       // [8][2048] HC mix output
+  __nv_bfloat16* dmtp_qkvg = nullptr;    // [8][9216]
+  __nv_bfloat16* dmtp_q = nullptr;       // [8][4096]
+  __nv_bfloat16* dmtp_k = nullptr;       // [8][512]
+  __nv_bfloat16* dmtp_v = nullptr;       // [8][512]
+  __nv_bfloat16* dmtp_attn = nullptr;    // [8][4096] gated attention output
+  __nv_bfloat16* dmtp_mlp_h = nullptr;   // [8][512]
+  __nv_bfloat16* dmtp_out = nullptr;     // [8][2048] final hc_mixer output
+  float* dmtp_attn_ws = nullptr;         // split-K partials
+  float* dmtp_topk_vals = nullptr;       // [7][16]: row 0 = T1, rows 1..6 = block rows 1..6
+  int32_t* dmtp_topk_ids = nullptr;      // [7][16]
+  float* dmtp_g = nullptr;               // [6][256] selector projection
+  int32_t* dmtp_t1 = nullptr;            // [4]
+  int32_t* dmtp_frontier = nullptr;      // [4]
+  __nv_bfloat16* dmtp_cond_n = nullptr;      // [2048]
+  __nv_bfloat16* dmtp_cond_r = nullptr;      // [256]
+  __nv_bfloat16* dmtp_cond_delta = nullptr;  // [2048]
 
   // Loop adapter scratch (only populated when options.has_loop is true; cat/mid/delta alias GDN/QSA).
   float* loop_anchor = nullptr;         // FP32 [T][8192]

@@ -9,6 +9,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/ple/ple.h"
 #include "model/dflash_weights.h"
+#include "model/dmtp_weights.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
@@ -71,6 +72,7 @@ struct ForwardContext {
     cudaStream_t aux_stream              = nullptr;
     const RuntimeAblation* ablation      = nullptr;
     const DFlashWeights* dflash          = nullptr;
+    const DmtpWeights* dmtp              = nullptr;
     const LoopWeights* loop              = nullptr;
 };
 
@@ -108,7 +110,7 @@ public:
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
-    void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s);
+    void mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s, bool join_aux_before_moe = false);
     void mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream_t s);
 
     // DFlash2 context KV materialization (prefill: pos0_dev=nullptr; decode/verify: device pos0 &
@@ -123,9 +125,26 @@ public:
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
                             cudaStream_t s);
 
+    // DMTP: tap 4 = the target final-mixer output `mix` [T][2048] (rows 0..T-1 of the tap buffer).
+    void dmtp_capture_final_tap(const __nv_bfloat16* mix, int32_t T, cudaStream_t s);
+    // DMTP context K/V of the T tapped rows (prefill: pos0_dev = nullptr, positions pos0_host + t;
+    // decode/verify: positions *pos0_dev + t, rows t < *valid_count_dev only).
+    void dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
+                                  const int32_t* valid_count_dev, int32_t pos0_host,
+                                  cudaStream_t s, bool skip_swa = false);
+    // DMTP draft from the MTP head hidden `h_mtp` BF16 [2048]: T1 (drafts_out[0], dists_out[0]),
+    // the 8-row block [anchor, T1, mask..] at frontier *pos0_dev (+ *add_count_dev), then the
+    // selector walk over block rows 1..6 (drafts_out[1..6], dists_out[1..6]).
+    void dmtp_draft(const __nv_bfloat16* h_mtp, const int32_t* anchor_dev, const int32_t* pos0_dev,
+                    const int32_t* add_count_dev, const uint32_t* seq_dev,
+                    const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
+                    kernels::DraftDistribution* dists_out, cudaStream_t s);
+
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);
     void join_background(cudaStream_t s);
+    cudaStream_t fork_aux_stream(cudaStream_t s);
+    void join_aux_stream(cudaStream_t s);
 
     [[nodiscard]] const ForwardContext& context() const noexcept { return ctx_; }
 
@@ -137,17 +156,18 @@ private:
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s);
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s);
+    void gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat16* mix_out, cudaStream_t s);
     void ple(const StepIo& io, cudaStream_t s);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s);
+    void dmtp_block_layer(int32_t l, cudaStream_t s);
     void apply_loop_workspace_entry(int32_t pass_idx, int32_t T, cudaStream_t s);
     void apply_loop_mixer(const LoopMixerLayerWeights& m, int32_t pass_idx, int32_t T,
                           cudaStream_t s);
 
     cudaStream_t fork_aux(const StepIo& io, cudaStream_t s);
-    cudaStream_t fork_aux_stream(cudaStream_t s);
     void join_aux(cudaStream_t s);
 
     ForwardContext ctx_;

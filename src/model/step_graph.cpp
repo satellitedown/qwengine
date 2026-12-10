@@ -48,6 +48,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
       use_graphs_(use_graphs),
       mtp_(mtp),
       dflash_(dflash),
+      dmtp_(dflash && rt.has_dmtp()),
       logit_diagnostics_(logit_diagnostics) {
     if (mtp_ && dflash_) {
         throw std::invalid_argument("StepRunner: MTP and DFlash2 are mutually exclusive");
@@ -55,8 +56,8 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     if (mtp_ && !rt_.options().mtp) {
         throw std::invalid_argument("StepRunner: MTP requires runtime MTP");
     }
-    if (dflash_ && !rt_.has_dflash()) {
-        throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2");
+    if (dflash_ && !rt_.has_dflash() && !rt_.has_dmtp()) {
+        throw std::invalid_argument("StepRunner: DFlash2 requires runtime DFlash2 or DMTP");
     }
     {
         int dev = 0, sms = 0;
@@ -179,6 +180,46 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool
     }
 }
 
+// DMTP round: native MTP over the verify rows (bridge on the last committed row) gives h_MTP in
+// ws.mix, then T1 + the 8-row block + the selector walk write the 7 next drafts.
+void StepRunner::enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0_dev,
+                              const int32_t* add_count_dev, cudaStream_t s, bool mat_aux) {
+    Forward& fwd        = rt_.forward();
+    Workspace& ws       = rt_.ws();
+    const MtpWeights& m = rt_.weights().mtp();
+    step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
+    StepIo bio;
+    bio.T         = T;
+    bio.tokens    = scratch_->alignment_ids;
+    bio.positions = in_dev_->positions;
+    bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    if (T == 1) {
+        fwd.mtp_layer(x_src, bio, s);
+        fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
+    } else {
+        fwd.mtp_layer_kv_prep(x_src, bio, s);
+        step_select_mtp_qsa(ws.q, ws.qkv, ws.q_idx, ws.inj, ws.X_mtp, out_dev_, x_ar_, s);
+        bool joined_aux = false;
+        if (mat_aux) {
+            const cudaStream_t aux = fwd.fork_aux_stream(s);
+            if (aux) {
+                fwd.dmtp_context_materialize(T, pos0_dev, add_count_dev, 0, aux);
+                joined_aux = true;
+            } else {
+                fwd.dmtp_context_materialize(T, pos0_dev, add_count_dev, 0, s);
+            }
+        }
+        StepIo mio1;
+        mio1.T         = 1;
+        mio1.positions = &scratch_->bridge_pos;
+        mio1.pass      = Pass::Decode;
+        fwd.mtp_layer_finish_single(x_ar_, mio1, s, joined_aux);
+        fwd.final_mixer(m.mixer, x_ar_, 1, ws.mix, s);
+    }
+    fwd.dmtp_draft(ws.mix, &out_dev_->anchor, pos0_dev, add_count_dev, &in_dev_->seq, config_dev_,
+                   out_dev_->mtp_drafts, dists_->next, s);
+}
+
 void StepRunner::draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                               k::DraftDistribution* dist, cudaStream_t s) {
     Forward& fwd         = rt_.forward();
@@ -232,6 +273,7 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     fwd.embed(io, s);
     fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
+    if (dmtp_) fwd.dmtp_capture_final_tap(ws.mix, T, s);
     fwd.lm_head(ws.mix, T, ws.logits, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
     bool transition_done = false;
@@ -278,7 +320,17 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         }
         k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
     }
-    if (dflash_) {
+    if (dmtp_) {
+        static const bool dmtp_mat_aux_cfg = [] {
+            const char* e = std::getenv("QWENGINE_DMTP_MAT_AUX");
+            return e == nullptr || e[0] != '0';
+        }();
+        const bool mat_aux = dmtp_mat_aux_cfg && draft && T >= 2;
+        if (!mat_aux) {
+            fwd.dmtp_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
+        }
+        if (draft) enqueue_dmtp(T, ws.X, &in_dev_->positions[0], &out_dev_->licensed_count, s, mat_aux);
+    } else if (dflash_) {
         fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
         if (draft) {
             fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
@@ -344,7 +396,11 @@ StepResult StepRunner::first_token(int32_t length) {
     const bool draft_mtp    = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
     const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
-    if (draft_dflash) {
+    if (draft_dflash && dmtp_) {
+        rt_.sync_dflash_supplement(s);
+        // Prompt taps and context K/V were materialized by the prefill; the anchor sits at `length`.
+        enqueue_dmtp(1, x_last, &in_dev_->length, nullptr, s);
+    } else if (draft_dflash) {
         rt_.sync_dflash_supplement(s);
         fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
                                config_dev_, out_dev_->mtp_drafts, dists_->next,

@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
+#include "kernels/dflash/dmtp.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 #include "kernels/ple/ple.h"
@@ -74,6 +75,22 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
     }
     best = std::max(best, kernels::linear_bf16_workspace_bytes(
                               256, 2048, LinearEpilogue::StoreF32, kernels::kDflashDraftSlots));
+  }
+  if (o.has_dmtp) {
+    const LinearShape dm_fp8[] = {
+        {2048, 10240, LinearEpilogue::StoreBf16, T},
+        {1024, 2048, LinearEpilogue::StoreBf16, T},
+        {512, 2048, LinearEpilogue::StoreBf16, kernels::kDmtpBlock},
+        {9216, 2048, LinearEpilogue::StoreBf16, kernels::kDmtpBlock},
+        {2048, 4096, LinearEpilogue::StoreBf16, kernels::kDmtpBlock},
+        {1024, 2048, LinearEpilogue::SwiGlu, kernels::kDmtpBlock},
+        {2048, 512, LinearEpilogue::StoreBf16, kernels::kDmtpBlock},
+    };
+    for (const auto& s : dm_fp8) best = std::max(best, kernels::linear_fp8_workspace_bytes(s.n, s.k, s.rows));
+    best = std::max(best, kernels::linear_bf16_workspace_bytes(256, 2048, LinearEpilogue::StoreF32,
+                                                               kernels::kDmtpScored));
+    best = std::max(best, kernels::linear_bf16_workspace_bytes(256, 2048, LinearEpilogue::StoreBf16, 1));
+    best = std::max(best, kernels::linear_bf16_workspace_bytes(2048, 256, LinearEpilogue::StoreBf16, 1));
   }
   if (o.has_loop) {
     const int32_t r = std::max<int32_t>(16, o.loop_rank);
@@ -185,8 +202,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
 
   w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
 
-  if (o.has_dflash) {
-    const int32_t df_ctx = std::min(o.max_tokens, kernels::kDflashRingCapacity);
+  if (o.has_dflash || o.has_dmtp) {
+    const int32_t df_ctx = o.has_dmtp ? o.max_tokens : std::min(o.max_tokens, kernels::kDflashRingCapacity);
     w.dflash_max_ctx_rows = df_ctx;
     w.dflash_feat =
         c.take<__nv_bfloat16>(std::size_t(df_ctx) * kernels::kDflashNumTaps * kernels::kDflashHidden);
@@ -217,6 +234,29 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_supp_ids = c.take<int32_t>(kernels::kDflashMaxSupplement);
     w.dflash_supp_count = c.take<int32_t>(4);
     w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
+  }
+  if (o.has_dmtp) {
+    constexpr std::size_t B = kernels::kDmtpBlock;
+    w.dmtp_ctx_n = c.take<__nv_bfloat16>(T * kernels::kDmtpHidden);
+    w.dmtp_ctx_kv = c.take<__nv_bfloat16>(T * 2 * kernels::kDmtpKvDim);
+    w.dmtp_S = c.take<float>(B * dims::kStreamHidden);
+    w.dmtp_m = c.take<__nv_bfloat16>(B * kernels::kDmtpHidden);
+    w.dmtp_qkvg = c.take<__nv_bfloat16>(B * kernels::kDmtpQkvgRows);
+    w.dmtp_q = c.take<__nv_bfloat16>(B * kernels::kDmtpQDim);
+    w.dmtp_k = c.take<__nv_bfloat16>(B * kernels::kDmtpKvDim);
+    w.dmtp_v = c.take<__nv_bfloat16>(B * kernels::kDmtpKvDim);
+    w.dmtp_attn = c.take<__nv_bfloat16>(B * kernels::kDmtpQDim);
+    w.dmtp_mlp_h = c.take<__nv_bfloat16>(B * kernels::kDmtpInter);
+    w.dmtp_out = c.take<__nv_bfloat16>(B * kernels::kDmtpHidden);
+    w.dmtp_attn_ws = static_cast<float*>(c.bytes(kernels::dmtp_attn_workspace_bytes()));
+    w.dmtp_topk_vals = c.take<float>(std::size_t(kernels::kDmtpScored + 1) * 16);
+    w.dmtp_topk_ids = c.take<int32_t>(std::size_t(kernels::kDmtpScored + 1) * 16);
+    w.dmtp_g = c.take<float>(std::size_t(kernels::kDmtpScored) * 256);
+    w.dmtp_t1 = c.take<int32_t>(4);
+    w.dmtp_frontier = c.take<int32_t>(4);
+    w.dmtp_cond_n = c.take<__nv_bfloat16>(kernels::kDmtpHidden);
+    w.dmtp_cond_r = c.take<__nv_bfloat16>(256);
+    w.dmtp_cond_delta = c.take<__nv_bfloat16>(kernels::kDmtpHidden);
   }
 
   if (o.has_loop) {

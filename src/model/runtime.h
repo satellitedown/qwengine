@@ -79,6 +79,8 @@ public:
     [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const DmtpWeights& dmtp_weights() const noexcept { return dmtp_weights_; }
+    [[nodiscard]] bool has_dmtp() const noexcept { return dmtp_weights_.loaded(); }
     [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
     [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
@@ -141,6 +143,7 @@ private:
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
+    DmtpWeights dmtp_weights_;
     LoopWeights loop_weights_;
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;

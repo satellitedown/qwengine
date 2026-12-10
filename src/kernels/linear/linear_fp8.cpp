@@ -29,7 +29,10 @@ const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048
                          &detail::kFp8N32768K2048,       &detail::kFp8N49152K2048,
                          &detail::kFp8N512K2048,         &detail::kFp8N2560K2048,
                          &detail::kFp8N12288K2048SwiGlu, &detail::kFp8N2048K6144,
-                         &detail::kFp8N2048K10240};
+                         &detail::kFp8N2048K10240,
+                         // DMTP draft (after the same-(N, K) entries: find_shape(n, k) keeps them).
+                         &detail::kFp8N1024K2048Store,   &detail::kFp8N2048K4096Store,
+                         &detail::kFp8N2048K512Store};
 
 const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k) {
     for (const auto* shape : kShapes)

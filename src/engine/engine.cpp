@@ -549,10 +549,10 @@ void Engine::Impl::process(RequestState& rq) {
         } else {
             ++local_.snapshot_restores;
             sessions_->drop_above(reused);
-            rt_->reset_dflash_supplement(
-                std::span<const std::int32_t>(prompt).subspan(0, std::size_t(reused)));
             spdlog::info("reused {} tokens", reused);
         }
+        // Seed the draft-vocabulary supplement from the full prompt so prompt-only IDs can be drafted.
+        rt_->reset_dflash_supplement(std::span<const std::int32_t>(prompt));
     } catch (...) {
         seq_.clear();
         sessions_->clear();

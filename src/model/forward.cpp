@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
+#include "kernels/dflash/dmtp.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
@@ -82,6 +83,7 @@ cudaStream_t Forward::fork_aux(const StepIo& io, cudaStream_t s) {
     return fork_aux_stream(s);
 }
 
+void Forward::join_aux_stream(cudaStream_t s) { join_aux(s); }
 void Forward::join_aux(cudaStream_t s) {
     check(cudaEventRecord(aux_join_, ctx_.aux_stream), "aux join");
     check(cudaStreamWaitEvent(s, aux_join_, 0), "aux join wait");
@@ -126,9 +128,14 @@ void Forward::gr_front(const float* X, int32_t T, const float* hc_norm,
 }
 
 void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s) {
+    gr_read(w, X, T, ctx_.ws->mix, s);
+}
+
+void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat16* mix_out,
+                      cudaStream_t s) {
     Workspace& ws = *ctx_.ws;
     gr_front(X, T, w.hc_norm.data, w.inject.data, w.down, s);
-    dense(ws.r, T, w.up, k::linear_gr_mix(ws.mix, ws.Xn), s);
+    dense(ws.r, T, w.up, k::linear_gr_mix(mix_out, ws.Xn), s);
 }
 
 void Forward::final_mixer(const MixerWeights& w, const float* X, int32_t rows,
@@ -389,6 +396,9 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
             const int32_t row_off = std::max<int32_t>(0, io.T - ws.dflash_max_ctx_rows);
             k::dflash_capture_tap(ws.mix, io.T, row_off, tap_slot, ws.dflash_feat, s);
         }
+    } else if (capture_dflash && ctx_.dmtp && ctx_.dmtp->loaded()) {
+        const int32_t tap_slot = DmtpWeights::tap_slot_for_layer(l);
+        if (tap_slot >= 0) k::dflash_capture_tap(ws.mix, io.T, 0, tap_slot, ws.dflash_feat, s);
     }
     if (gr_read_hook_ && io.pass == Pass::Prefill) {
         check(cudaStreamSynchronize(s), "gr_read_hook attn");
@@ -545,7 +555,8 @@ void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream
     }
 }
 
-void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s) {
+void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStream_t s,
+                                      bool join_aux_before_moe) {
     Workspace& ws           = *ctx_.ws;
     const MtpWeights& m     = ctx_.weights->mtp();
     const QsaLayerState& st = ctx_.state->qsa(kMtpCache);
@@ -557,6 +568,7 @@ void Forward::mtp_layer_finish_single(float* x_inout, const StepIo& io, cudaStre
                      ws.attn_ws_bytes, ws.attn, s);
     dense(ws.attn, 1, w.o, k::linear_gr_write(x_inout, ws.inj), s);
     gr_read(m.mlp_gr, x_inout, 1, s);
+    if (join_aux_before_moe) join_aux(s);
     moe(m.moe, -1, x_inout, io, s);
 }
 
@@ -740,6 +752,171 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                 df.selector().predecessor_codebook,
                                 df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
                                 seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+}
+
+void Forward::dmtp_capture_final_tap(const __nv_bfloat16* mix, int32_t T, cudaStream_t s) {
+    k::dflash_capture_tap(mix, T, 0, k::kDmtpTaps - 1, ctx_.ws->dflash_feat, s);
+}
+
+void Forward::dmtp_context_materialize(int32_t T, const int32_t* pos0_dev,
+                                       const int32_t* valid_count_dev, int32_t pos0_host,
+                                       cudaStream_t s, bool skip_swa) {
+    if (!ctx_.dmtp || !ctx_.dmtp->loaded()) throw std::logic_error("dmtp_context_materialize: no DMTP");
+    if (T <= 0) return;
+    Workspace& ws         = *ctx_.ws;
+    ModelState& st        = *ctx_.state;
+    const DmtpWeights& dm = *ctx_.dmtp;
+    dense(ws.dflash_feat, T, dm.fc(), k::linear_store_bf16(ws.dflash_ctx), s);
+    k::rmsnorm_bf16(ws.dflash_ctx, T, k::kDmtpHidden, dm.hidden_norm().data, ws.dmtp_ctx_n, s);
+    for (int32_t l = 0; l < k::kDmtpLayers; ++l) {
+        const bool ring   = l + 1 < k::kDmtpLayers;
+        if (ring && skip_swa) continue;
+        // A prefill chunk writes only its last 2048 rows into a ring (no two rows share a slot).
+        const int32_t row0 = ring && !pos0_dev ? std::max<int32_t>(0, T - k::kDmtpRing) : 0;
+        dense(ws.dmtp_ctx_n + std::size_t(row0) * k::kDmtpHidden, T - row0, dm.layer(l).kv,
+              k::linear_store_bf16(ws.dmtp_ctx_kv), s);
+        k::dmtp_ctx_kv_write(ws.dmtp_ctx_kv, dm.layer(l).k_norm.data, pos0_dev, valid_count_dev, T,
+                             row0, pos0_host, ring ? k::kDmtpRing - 1 : 0x7fffffff, st.dmtp_k(l),
+                             st.dmtp_v(l), s, ring ? nullptr : st.dmtp_full_scales());
+    }
+}
+
+void Forward::dmtp_block_layer(int32_t l, cudaStream_t s) {
+    Workspace& ws             = *ctx_.ws;
+    ModelState& st            = *ctx_.state;
+    const DmtpLayerWeights& L = ctx_.dmtp->layer(l);
+    constexpr int32_t B       = k::kDmtpBlock;
+    const bool full           = l + 1 == k::kDmtpLayers;
+
+    gr_read(L.attn_hc, ws.dmtp_S, B, ws.dmtp_m, s);
+    dense(ws.dmtp_m, B, L.attention_conv.kernel_projection, k::linear_store_bf16(ws.dflash_conv_proj), s);
+    k::dflash_conv_prepare(ws.dmtp_m, ws.dflash_conv_proj, L.attention_conv.base_kernel, B,
+                           ws.dflash_conv_in, s);
+    dense(ws.dflash_conv_in, B, L.qkvg, k::linear_store_bf16(ws.dmtp_qkvg), s);
+    k::dmtp_qk_norm_rope(ws.dmtp_qkvg, L.q_norm.data, L.k_norm.data, ws.dmtp_frontier, B, ws.dmtp_q,
+                         ws.dmtp_k, ws.dmtp_v, s);
+    k::dmtp_attention(ws.dmtp_q, ws.dmtp_k, ws.dmtp_v, st.dmtp_k(l), st.dmtp_v(l), ws.dmtp_frontier, B,
+                      full ? -1 : k::kDmtpRing, full ? 0x7fffffff : k::kDmtpRing - 1,
+                      full ? k::kDmtpFullSplits : k::kDmtpSwaSplits, ws.dmtp_qkvg, ws.dmtp_attn,
+                      ws.dmtp_attn_ws, s, full ? st.dmtp_full_scales() : nullptr);
+    dense(ws.dmtp_attn, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+    k::dmtp_conv_finish_combine(ws.dflash_sub_out, ws.dflash_conv_proj, L.attention_conv.base_kernel,
+                                ws.inj, 0.0f, B, ws.dmtp_S, s);
+
+    gr_read(L.mlp_hc, ws.dmtp_S, B, ws.dmtp_m, s);
+    dense(ws.dmtp_m, B, L.mlp_conv.kernel_projection, k::linear_store_bf16(ws.dflash_conv_proj), s);
+    k::dflash_conv_prepare(ws.dmtp_m, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B, ws.dflash_conv_in, s);
+    dense(ws.dflash_conv_in, B, L.gate_up, k::linear_swiglu(ws.dmtp_mlp_h), s);
+    dense(ws.dmtp_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+    k::dmtp_conv_finish_combine(ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.inj,
+                                k::kDmtpMlpClip, B, ws.dmtp_S, s);
+}
+
+void Forward::dmtp_draft(const __nv_bfloat16* h_mtp, const int32_t* anchor_dev,
+                         const int32_t* pos0_dev, const int32_t* add_count_dev,
+                         const uint32_t* seq_dev, const k::SamplingConfig* sampling_cfg,
+                         int32_t* drafts_out, k::DraftDistribution* dists_out, cudaStream_t s) {
+    if (!ctx_.dmtp || !ctx_.dmtp->loaded()) throw std::logic_error("dmtp_draft: no DMTP");
+    Workspace& ws         = *ctx_.ws;
+    const DmtpWeights& dm = *ctx_.dmtp;
+    constexpr int32_t B   = k::kDmtpBlock;
+    constexpr int32_t R   = k::kDmtpScored;
+
+    // with a draft vocabulary built, both proposal heads read the 32K/49K-row
+    // shortlist plus the per-sequence supplement (out-of-list ids seen in this sequence, scored
+    // against the full lm_head) instead of two full 248K-row lm_head passes. Verification is
+    // unchanged (full vocabulary), so only the proposals change.
+    const bool use_short = ctx_.weights->draft_head().codes != nullptr;
+    const auto propose_topk16 = [&](const __nv_bfloat16* x, int32_t rows, float* vals,
+                                    int32_t* ids) {
+        if (!use_short) {
+            lm_head(x, rows, ws.logits, s);
+            k::dflash_topk16(ws.logits, rows, dims::kVocab, nullptr, ws.dflash_topk_ws, vals, ids, s);
+            return;
+        }
+        draft_head(x, rows, ws.logits, s);
+        k::dflash_score_supplement_fp8(x, rows, ctx_.weights->lm_head().codes,
+                                       ctx_.weights->lm_head().scales, ws.dflash_supp_ids,
+                                       ws.dflash_supp_count, ws.dflash_supp_logits, s);
+        k::dflash_topk16(ws.logits, rows, ctx_.weights->draft_head().n, ctx_.weights->draft_vocab(),
+                         ws.dflash_topk_ws, vals, ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
+                         ws.dflash_supp_count);
+    };
+
+    static const bool dmtp_aux = [] {
+        const char* e = std::getenv("QWENGINE_DMTP_AUX");
+        return e == nullptr || e[0] != '0';
+    }();
+    StepIo fake_io;
+    fake_io.pass = Pass::Decode;
+
+    // T1 from the MTP head (drafts_out[0] doubles as the block's T1 token).
+    if (dmtp_aux && use_short) {
+        const cudaStream_t aux = fork_aux(fake_io, s);
+        if (aux) {
+            k::dflash_score_supplement_fp8(h_mtp, 1, ctx_.weights->lm_head().codes,
+                                           ctx_.weights->lm_head().scales, ws.dflash_supp_ids,
+                                           ws.dflash_supp_count, ws.dflash_supp_logits, aux);
+            draft_head(h_mtp, 1, ws.logits, s);
+            join_aux(s);
+            const cudaStream_t aux2 = fork_aux(fake_io, s);
+            k::rmsnorm_bf16(h_mtp, 1, k::kDmtpHidden, dm.conditioner().norm.data, ws.dmtp_cond_n, aux2);
+            dense(ws.dmtp_cond_n, 1, dm.conditioner().down, k::linear_store_bf16(ws.dmtp_cond_r), aux2);
+            dense(ws.dmtp_cond_r, 1, dm.conditioner().proj, k::linear_store_bf16(ws.dmtp_cond_delta), aux2);
+            k::dflash_topk16(ws.logits, 1, ctx_.weights->draft_head().n, ctx_.weights->draft_vocab(),
+                             ws.dflash_topk_ws, ws.dmtp_topk_vals, ws.dmtp_topk_ids, s,
+                             ws.dflash_supp_logits, ws.dflash_supp_ids, ws.dflash_supp_count);
+            k::dmtp_t1_select(ws.dmtp_topk_vals, ws.dmtp_topk_ids, sampling_cfg, pos0_dev,
+                              add_count_dev, seq_dev, ws.dmtp_frontier, drafts_out, dists_out, s);
+            join_aux(s);
+        } else {
+            propose_topk16(h_mtp, 1, ws.dmtp_topk_vals, ws.dmtp_topk_ids);
+            k::dmtp_t1_select(ws.dmtp_topk_vals, ws.dmtp_topk_ids, sampling_cfg, pos0_dev,
+                              add_count_dev, seq_dev, ws.dmtp_frontier, drafts_out, dists_out, s);
+            k::rmsnorm_bf16(h_mtp, 1, k::kDmtpHidden, dm.conditioner().norm.data, ws.dmtp_cond_n, s);
+            dense(ws.dmtp_cond_n, 1, dm.conditioner().down, k::linear_store_bf16(ws.dmtp_cond_r), s);
+            dense(ws.dmtp_cond_r, 1, dm.conditioner().proj, k::linear_store_bf16(ws.dmtp_cond_delta), s);
+        }
+    } else {
+        propose_topk16(h_mtp, 1, ws.dmtp_topk_vals, ws.dmtp_topk_ids);
+        k::dmtp_t1_select(ws.dmtp_topk_vals, ws.dmtp_topk_ids, sampling_cfg, pos0_dev, add_count_dev,
+                          seq_dev, ws.dmtp_frontier, drafts_out, dists_out, s);
+        k::rmsnorm_bf16(h_mtp, 1, k::kDmtpHidden, dm.conditioner().norm.data, ws.dmtp_cond_n, s);
+        dense(ws.dmtp_cond_n, 1, dm.conditioner().down, k::linear_store_bf16(ws.dmtp_cond_r), s);
+        dense(ws.dmtp_cond_r, 1, dm.conditioner().proj, k::linear_store_bf16(ws.dmtp_cond_delta), s);
+    }
+    k::dmtp_embed_block(ctx_.weights->embedding().device, anchor_dev, drafts_out, ws.dmtp_cond_delta,
+                        ws.dmtp_S, s);
+
+    for (int32_t l = 0; l < k::kDmtpLayers; ++l) dmtp_block_layer(l, s);
+    final_mixer(dm.hc_mixer(), ws.dmtp_S, B, ws.dmtp_out, s);
+
+    // Block rows 1..6 propose slots 2..7; the walk starts from T1.
+    const __nv_bfloat16* rows = ws.dmtp_out + k::kDmtpHidden;
+    if (dmtp_aux && use_short) {
+        const cudaStream_t aux = fork_aux(fake_io, s);
+        if (aux) {
+            dense(rows, R, dm.selector().hidden_projection, k::linear_store_f32(ws.dmtp_g), aux);
+            k::dflash_score_supplement_fp8(rows, R, ctx_.weights->lm_head().codes,
+                                           ctx_.weights->lm_head().scales, ws.dflash_supp_ids,
+                                           ws.dflash_supp_count, ws.dflash_supp_logits, aux);
+            draft_head(rows, R, ws.logits, s);
+            join_aux(s);
+            k::dflash_topk16(ws.logits, R, ctx_.weights->draft_head().n, ctx_.weights->draft_vocab(),
+                             ws.dflash_topk_ws, ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16, s,
+                             ws.dflash_supp_logits, ws.dflash_supp_ids, ws.dflash_supp_count);
+        } else {
+            propose_topk16(rows, R, ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16);
+            dense(rows, R, dm.selector().hidden_projection, k::linear_store_f32(ws.dmtp_g), s);
+        }
+    } else {
+        propose_topk16(rows, R, ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16);
+        dense(rows, R, dm.selector().hidden_projection, k::linear_store_f32(ws.dmtp_g), s);
+    }
+    k::dflash_select_candidates(ws.dmtp_topk_vals + 16, ws.dmtp_topk_ids + 16, ws.dmtp_g,
+                                dm.selector().predecessor_codebook, dm.selector().successor_codebook,
+                                drafts_out, ws.dmtp_frontier, seq_dev, sampling_cfg, R, drafts_out + 1,
+                                dists_out + 1, s);
 }
 
 }  // namespace qwengine::model

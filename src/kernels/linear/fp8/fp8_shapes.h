@@ -59,5 +59,8 @@ extern const Fp8ShapeEntry kFp8N2560K2048;         // DFlash2 fused qkv_proj
 extern const Fp8ShapeEntry kFp8N12288K2048SwiGlu;  // DFlash2 fused gate_up_proj + SwiGLU
 extern const Fp8ShapeEntry kFp8N2048K6144;         // DFlash2 MLP down_proj
 extern const Fp8ShapeEntry kFp8N2048K10240;        // DFlash2 target feature fusion fc
+extern const Fp8ShapeEntry kFp8N1024K2048Store;    // DMTP context K|V (per draft layer)
+extern const Fp8ShapeEntry kFp8N2048K4096Store;    // DMTP o_proj
+extern const Fp8ShapeEntry kFp8N2048K512Store;     // DMTP MLP down_proj
 
 } // namespace qwengine::kernels::detail

@@ -67,6 +67,8 @@ class StepRunner {
  private:
   void enqueue_step(int32_t T, cudaStream_t s, bool draft);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
+  void enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0_dev,
+                    const int32_t* add_count_dev, cudaStream_t s, bool mat_aux = false);
   void draft_tokens(int32_t rows, const int32_t* positions, int32_t overlay_len,
                     kernels::DraftDistribution* dist, cudaStream_t s);
   void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,
@@ -77,6 +79,7 @@ class StepRunner {
   bool use_graphs_;
   bool mtp_;
   bool dflash_;
+  bool dmtp_;  // dflash_ with a DMTP checkpoint: MTP head T1 + HC block drafts
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
   int32_t bg_fold_ctas_ = 128;
