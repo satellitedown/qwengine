@@ -56,6 +56,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wopt.load_mtp_experts = options_.mtp;
         wopt.read_threads     = options_.read_threads;
         weights_              = ModelWeights::load(sf, stream_, wopt);
+        if (options_.enable_vision) {
+            vision_encoder_ = VisionEncoder::try_load(sf, stream_);
+        }
 
         if (has_dflash) {
             dflash_weights_ =
@@ -208,7 +211,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             ple_store_->start_background_prewarm();
         }
         input_staging_ = std::make_unique<PinnedHostBuffer>(
-            sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
+            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 128));
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -262,10 +265,52 @@ void ModelRuntime::reset_sequence() {
     state_->reset(stream_);
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = io::NgramHistory::start(eos);
-    position_  = 0;
-    last_rows_ = 0;
+    history_    = io::NgramHistory::start(eos);
+    position_   = 0;
+    rope_delta_ = 0;
+    last_rows_  = 0;
     reset_dflash_supplement();
+}
+
+EncodedVisionBatch ModelRuntime::encode_vision(std::span<const VisionImageInput> images,
+                                               int32_t min_token_pos) {
+    EncodedVisionBatch out;
+    if (images.empty()) return out;
+    if (!vision_encoder_) {
+        throw RequestError(
+            RequestErrorKind::InvalidRequest,
+            options_.enable_vision
+                ? "vision encoder weights (model.visual.*) are not present in this checkpoint"
+                : "vision is disabled (--no-vision)");
+    }
+    int64_t total_tokens = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        total_tokens += img.token_count;
+    }
+    if (total_tokens == 0) return out;
+
+    const std::size_t need_bytes =
+        static_cast<std::size_t>(total_tokens) * dims::kVisionOutHidden * sizeof(__nv_bfloat16);
+    if (vision_embed_buf_.bytes < need_bytes) {
+        vision_embed_buf_ = DeviceBuffer(need_bytes);
+    }
+    auto* dev_base = static_cast<__nv_bfloat16*>(vision_embed_buf_.p);
+    out.embeds     = dev_base;
+    out.token_positions.reserve(static_cast<std::size_t>(total_tokens));
+
+    int64_t cursor = 0;
+    for (const auto& img : images) {
+        if (img.token_offset + img.token_count <= min_token_pos) continue;
+        vision_encoder_->encode_image(img.patches, img.grid_h, img.grid_w,
+                                      dev_base + cursor * dims::kVisionOutHidden, stream_,
+                                      img.content_hash);
+        for (int32_t k = 0; k < img.token_count; ++k) {
+            out.token_positions.push_back(img.token_offset + k);
+        }
+        cursor += img.token_count;
+    }
+    return out;
 }
 
 void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
@@ -331,7 +376,7 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token) {
+                           std::optional<int32_t> next_token, const VisionPrefillInput* vision) {
     if (tokens.empty()) return;
     if (position_ + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
@@ -346,13 +391,16 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, vision);
         done += std::size_t(T);
+    }
+    if (vision != nullptr) {
+        rope_delta_ = vision->rope_delta;
     }
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, const VisionPrefillInput* vision) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -383,6 +431,49 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.last_position = p0 + T - 1;
     io.ple_prev1     = history_.prev1;
     io.ple_prev2     = history_.prev2;
+
+    if (vision != nullptr && vision->mrope_t != nullptr && vision->mrope_h != nullptr &&
+        vision->mrope_w != nullptr) {
+        const int32_t ld     = T + 1;
+        int32_t* mrope_stage = pos + T;
+        int32_t* dst_t       = mrope_stage;
+        int32_t* dst_h       = mrope_stage + ld;
+        int32_t* dst_w       = mrope_stage + 2 * ld;
+        std::memcpy(dst_t, vision->mrope_t + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_h, vision->mrope_h + p0, sizeof(int32_t) * std::size_t(T));
+        std::memcpy(dst_w, vision->mrope_w + p0, sizeof(int32_t) * std::size_t(T));
+        // Slot T holds the 3D position of the block-start token (p0 / 4) * 4 for cross-chunk blocks.
+        const int32_t blk_start = (p0 / 4) * 4;
+        dst_t[T]                = vision->mrope_t[blk_start];
+        dst_h[T]                = vision->mrope_h[blk_start];
+        dst_w[T]                = vision->mrope_w[blk_start];
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, mrope_stage,
+                                   sizeof(int32_t) * std::size_t(3 * ld), cudaMemcpyHostToDevice,
+                                   stream_));
+        io.mrope_pos = w.mrope_pos;
+        io.mrope_ld  = ld;
+
+        if (vision->total_vision_tokens > 0 && vision->vision_embeds != nullptr &&
+            vision->vision_token_pos != nullptr) {
+            const int32_t* vbegin = vision->vision_token_pos;
+            const int32_t* vend   = vbegin + vision->total_vision_tokens;
+            const int32_t* lo     = std::lower_bound(vbegin, vend, p0);
+            const int32_t* hi     = std::lower_bound(lo, vend, p0 + T);
+            const int32_t vcount  = static_cast<int32_t>(hi - lo);
+            if (vcount > 0) {
+                int32_t* vpos_stage = mrope_stage + 3 * ld;
+                for (int32_t i = 0; i < vcount; ++i) vpos_stage[i] = lo[i] - p0;
+                CUDA_CHECK(cudaMemcpyAsync(w.vision_chunk_pos, vpos_stage,
+                                           sizeof(int32_t) * std::size_t(vcount),
+                                           cudaMemcpyHostToDevice, stream_));
+                const std::ptrdiff_t voff = lo - vbegin;
+                io.vision_embeds =
+                    vision->vision_embeds + std::size_t(voff) * dims::kVisionOutHidden;
+                io.vision_chunk_pos = w.vision_chunk_pos;
+                io.vision_count     = vcount;
+            }
+        }
+    }
 
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
@@ -496,6 +587,9 @@ std::string ModelRuntime::summary() const {
     if (loop_weights_.loaded()) {
         o << ", loop T=" << loop_weights_.num_passes() << " ("
           << double(loop_weights_.vram_bytes()) / double(1 << 20) << " MiB)";
+    }
+    if (vision_encoder_) {
+        o << ", vision " << double(vision_encoder_->vram_bytes()) / kGiB << " GiB";
     }
     return o.str();
 }
