@@ -7,6 +7,7 @@
 #include "serve/translate.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/tool_call_parser.h"
 
 #include <filesystem>
 #include <iostream>
@@ -234,6 +235,53 @@ void test_qwen4_frontend_if_present() {
     std::cout << "  qwen4 frontend + reasoning + tool-call parsing ok\n";
 }
 
+void test_tool_call_parser_recovery() {
+    const std::vector<std::string> tools{
+        R"({"type":"function","function":{"name":"grep","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"include":{"type":"string"}},"required":["pattern"]}}})"};
+    auto contract = text::build_tool_call_output_contract(tools, true);
+    require(contract != nullptr, "tool contract built");
+
+    const auto make_block = [](const std::string& pattern) {
+        return "<tool_call>\n<function=grep>\n<parameter=pattern>\n" + pattern +
+               "\n</parameter>\n<parameter=include>\n*.py\n</parameter>\n</function>\n</tool_call>";
+    };
+
+    // 1. Clean parallel calls.
+    {
+        const auto out =
+            text::parse_qwen_tool_call_output(make_block("A") + make_block("B") + make_block("C"), 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 3, "clean parallel calls");
+        require(out.diagnostics.fallback_reason == ToolCallParseFallbackReason::None, "clean fallback none");
+    }
+
+    // 2. Stray tags between valid <tool_call> blocks do not discard the turn.
+    {
+        const std::string text =
+            "Searching." + make_block("A") + make_block("B") + "</parameter></think>" + make_block("C");
+        const auto out = text::parse_qwen_tool_call_output(text, 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 3,
+                "recover all 3 calls across stray inter-block tags");
+        require(out.content == "Searching.", "preserve prefix content before first tool call");
+        require(out.diagnostics.fallback_reason == ToolCallParseFallbackReason::None, "recovered fallback none");
+    }
+
+    // 3. Stray trailing tag after the final valid call is ignored.
+    {
+        const auto out = text::parse_qwen_tool_call_output(make_block("A") + "</think>", 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 1,
+                "recover call with stray trailing tag");
+    }
+
+    // 4. Malformed first block with zero valid calls still falls back cleanly.
+    {
+        const auto out = text::parse_qwen_tool_call_output("<tool_call>broken", 64, *contract);
+        require(!out.is_tool_call_response && out.tool_calls.empty(), "malformed first call falls back");
+        require(out.diagnostics.fallback_reason == ToolCallParseFallbackReason::MalformedStructure,
+                "malformed first call reason");
+    }
+    std::cout << "  tool-call parser recovery ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -241,6 +289,7 @@ int main() {
     test_reasoning_effort_and_cli();
     test_speculation_controller();
     test_anthropic_messages_adapter();
+    test_tool_call_parser_recovery();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

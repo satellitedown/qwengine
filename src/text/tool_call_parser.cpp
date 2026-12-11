@@ -422,8 +422,13 @@ public:
                 return calls.empty() ? FallbackReason::MalformedStructure : FallbackReason::None;
             }
             if (!starts_with_at(text_, pos, kToolOpen)) {
-                return calls.empty() ? FallbackReason::MalformedStructure
-                                     : FallbackReason::TrailingContent;
+                if (calls.empty()) { return FallbackReason::MalformedStructure; }
+                // Stray tokens after a complete call (for example a leaked "</think>" or
+                // "</parameter>") must not discard the calls already parsed. Skip ahead to the
+                // next call block; if none follows, ignore the trailing tokens.
+                const std::size_t next = text_.find(kToolOpen, pos);
+                if (next == std::string_view::npos) { return FallbackReason::None; }
+                pos = next;
             }
 
             RawToolCall call;
