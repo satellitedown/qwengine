@@ -26,17 +26,19 @@ bool aligned(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-constexpr int kNormWarps = 1;
+constexpr int kDecodeNormWarps  = 1;
+constexpr int kPrefillNormWarps = 8;
 
 // One warp per (token, value head); each lane owns 4 consecutive dims. Programmatic dependent
 // (pdl.cuh): the weight loads before pdl_wait(), core and z after it.
-__global__ void __launch_bounds__(kNormWarps* kWarpSize)
+template <int NormWarps>
+__global__ void __launch_bounds__(NormWarps * kWarpSize)
     gdn_out_norm_kernel(const __nv_bfloat16* __restrict__ core, const __nv_bfloat16* __restrict__ z,
                         std::int64_t z_ld, const float* __restrict__ w,
                         __nv_bfloat16* __restrict__ out, std::int64_t rows) {
     pdl_trigger();
     const int lane         = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
-    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * kNormWarps + threadIdx.x / kWarpSize;
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * NormWarps + threadIdx.x / kWarpSize;
     if (row >= rows) { return; }
     const std::int64_t t = row / gdn_dims::kValueHeads;
     const std::int64_t h = row - t * gdn_dims::kValueHeads;
@@ -93,8 +95,16 @@ void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_
     require(z_ld >= gdn_dims::kValueDim && z_ld % 4 == 0, kOp, "invalid z row stride");
     require(tokens >= 1, kOp, "tokens must be positive");
     const std::int64_t rows = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
-    CUDA_CHECK(pdl_launch(gdn_out_norm_kernel, dim3(static_cast<unsigned>((rows + kNormWarps - 1) / kNormWarps)),
-                          dim3(kNormWarps * kWarpSize), 0, stream, core, z, std::int64_t(z_ld), w, out, rows));
+    if (tokens <= 16) {
+        CUDA_CHECK(pdl_launch(gdn_out_norm_kernel<kDecodeNormWarps>,
+                              dim3(static_cast<unsigned>((rows + kDecodeNormWarps - 1) / kDecodeNormWarps)),
+                              dim3(kDecodeNormWarps * kWarpSize), 0, stream, core, z, std::int64_t(z_ld), w, out, rows));
+    } else {
+        gdn_out_norm_kernel<kPrefillNormWarps><<<
+            static_cast<unsigned>((rows + kPrefillNormWarps - 1) / kPrefillNormWarps),
+            kPrefillNormWarps * kWarpSize, 0, stream>>>(core, z, std::int64_t(z_ld), w, out, rows);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace qwengine::kernels

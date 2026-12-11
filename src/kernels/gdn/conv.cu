@@ -84,11 +84,20 @@ void gdn_conv_prefill(const __nv_bfloat16* qkvz, const float* conv_w,
     require_common(qkvz, conv_w, conv_out, kOp);
     require(aligned(state_in, 4) && aligned(state_out, 4), kOp, "invalid state pointer");
     require(tokens >= 1, kOp, "tokens must be positive");
-    constexpr std::int64_t pair_blocks = (gdn_dims::kConvChannels / 2 + kThreads - 1) / kThreads;
-    const std::int64_t blocks          = pair_blocks * tokens;
-    require(blocks <= 0x7fffffff, kOp, "grid too large");
-    gdn::conv_prefill_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
-        qkvz, conv_w, state_in, conv_out, tokens);
+    if (tokens >= 16 && aligned(qkvz, 8) && aligned(state_in, 8) && aligned(conv_out, 8) &&
+        (gdn_dims::kConvChannels % 4) == 0 && (gdn_dims::kQkvzLd % 4) == 0) {
+        constexpr int kTokTile = 32;
+        constexpr unsigned gx  = static_cast<unsigned>((gdn_dims::kConvChannels / 4 + kThreads - 1) / kThreads);
+        const unsigned gy      = static_cast<unsigned>((tokens + kTokTile - 1) / kTokTile);
+        gdn::conv_prefill_vec4_kernel<kTokTile><<<dim3(gx, gy), kThreads, 0, stream>>>(
+            qkvz, conv_w, state_in, conv_out, tokens);
+    } else {
+        constexpr std::int64_t pair_blocks = (gdn_dims::kConvChannels / 2 + kThreads - 1) / kThreads;
+        const std::int64_t blocks          = pair_blocks * tokens;
+        require(blocks <= 0x7fffffff, kOp, "grid too large");
+        gdn::conv_prefill_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            qkvz, conv_w, state_in, conv_out, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
     gdn::conv_prefill_state_kernel<<<gdn_dims::kConvChannels / kThreads, kThreads, 0, stream>>>(
         qkvz, state_in, state_out, tokens);

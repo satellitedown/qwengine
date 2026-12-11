@@ -210,12 +210,12 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
             });
             us["11b_moe_route_x40"] += timer.measure_us(s, [&] {
-                k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
+                k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
             });
             us["12_moe_shared_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.mix, L.moe.shared_gate_up, k::linear_swiglu(ws.shared_h));
                 dense_fp8(ws.shared_h, L.moe.shared_down,
-                          k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows));
+                          k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride));
             });
             us["13_moe_up_x40"] += timer.measure_us(s, [&] {
                 k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, L.experts, ws.moe_decode.act, false, s);

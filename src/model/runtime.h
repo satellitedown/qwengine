@@ -92,13 +92,15 @@ public:
     [[nodiscard]] bool ple_in_vram() const noexcept { return ple_vram_.p != nullptr; }
     [[nodiscard]] std::size_t ple_vram_bytes() const noexcept { return ple_vram_.bytes; }
     [[nodiscard]] uint8_t* ple_staging_host() const noexcept {
-        return static_cast<uint8_t*>(ple_buf_.data());
+        return static_cast<uint8_t*>(ple_buf_[0].data());
     }
     [[nodiscard]] const uint8_t* ple_staging_device() const noexcept {
-        return static_cast<const uint8_t*>(ple_buf_.device_ptr());
+        return static_cast<const uint8_t*>(ple_buf_[0].device_ptr());
     }
     [[nodiscard]] std::size_t host_pinned_bytes() const noexcept {
-        return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
+        return ple_buf_[0].size() + ple_buf_[1].size() +
+               (input_staging_[0] ? input_staging_[0]->size() : 0) +
+               (input_staging_[1] ? input_staging_[1]->size() : 0);
     }
 
     // New sequence: zero all state, position 0, n-gram history at sequence start.
@@ -148,8 +150,10 @@ private:
     std::unique_ptr<ModelState> state_;
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
-    MappedHostBuffer ple_buf_;
-    std::unique_ptr<PinnedHostBuffer> input_staging_;
+    MappedHostBuffer ple_buf_[2];
+    std::unique_ptr<PinnedHostBuffer> input_staging_[2];
+    cudaEvent_t stage_done_[2] = {nullptr, nullptr};
+    int32_t stage_slot_        = 0;
     std::unique_ptr<Forward> forward_;
     io::NgramHistory history_{};
     int32_t position_  = 0;

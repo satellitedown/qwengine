@@ -48,7 +48,7 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
       {2048, 2048, LinearEpilogue::StoreBf16, 4 * T}, {248320, 2048, LinearEpilogue::StoreF32, o.logit_rows},
   };
   const LinearShape bf16_always[] = {
-      {257, 2048, LinearEpilogue::StoreF32, T},
+      {dims::kRouterStride, 2048, LinearEpilogue::StoreF32, T},
       {64, 2048, LinearEpilogue::StoreF32, T},
       {640, 2048, LinearEpilogue::StoreBf16, T},
   };
@@ -167,7 +167,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   }
   c.off = std::max({c.off, ple_end, gdn_end, qsa_end, moe_end});
 
-  w.router = c.take<float>(T * dims::kRouterRows);
+  w.router = c.take<float>(T * dims::kRouterStride);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
   w.y_shared = c.take<float>(T * dims::kHidden);
   {

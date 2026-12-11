@@ -148,6 +148,49 @@ __global__ void conv_prefill_kernel(const __nv_bfloat16* __restrict__ x,
     store_vec(out + static_cast<std::int64_t>(t) * kConvC + 2 * p, __floats2bfloat162_rn(lo, hi));
 }
 
+// Vectorized shift-register prefill: each thread owns 4 contiguous channels (8B aligned) across
+// up to TokTile consecutive tokens, loading conv weights once and each input element ~1x.
+template <int TokTile>
+__global__ void __launch_bounds__(256)
+    conv_prefill_vec4_kernel(const __nv_bfloat16* __restrict__ x,
+                             const float* __restrict__ weight,
+                             const __nv_bfloat16* __restrict__ state_in,
+                             __nv_bfloat16* __restrict__ out, std::int32_t T) {
+    const std::int64_t c0 = (static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    const std::int32_t t0 = static_cast<std::int32_t>(blockIdx.y) * TokTile;
+    if (c0 >= kConvC || t0 >= T) { return; }
+    const std::int32_t t_end = t0 + TokTile < T ? t0 + TokTile : T;
+    const float4 w0 = conv_weight(weight, c0 + 0);
+    const float4 w1 = conv_weight(weight, c0 + 1);
+    const float4 w2 = conv_weight(weight, c0 + 2);
+    const float4 w3 = conv_weight(weight, c0 + 3);
+    auto load4 = [&](std::int32_t pos) {
+        const __nv_bfloat16* src = pos < 0
+            ? (state_in + (pos + 3) * kConvC + c0)
+            : (x + static_cast<std::int64_t>(pos) * kXLd + c0);
+        return load_vec<uint2>(src);
+    };
+    auto lo_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u)); };
+    auto hi_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u >> 16)); };
+    uint2 s0 = load4(t0 - 3);
+    uint2 s1 = load4(t0 - 2);
+    uint2 s2 = load4(t0 - 1);
+    for (std::int32_t t = t0; t < t_end; ++t) {
+        const uint2 x3 = load_vec<uint2>(x + static_cast<std::int64_t>(t) * kXLd + c0);
+        const float r0 = conv4_silu(w0, lo_bf(s0.x), lo_bf(s1.x), lo_bf(s2.x), lo_bf(x3.x));
+        const float r1 = conv4_silu(w1, hi_bf(s0.x), hi_bf(s1.x), hi_bf(s2.x), hi_bf(x3.x));
+        const float r2 = conv4_silu(w2, lo_bf(s0.y), lo_bf(s1.y), lo_bf(s2.y), lo_bf(x3.y));
+        const float r3 = conv4_silu(w3, hi_bf(s0.y), hi_bf(s1.y), hi_bf(s2.y), hi_bf(x3.y));
+        uint2 packed;
+        const __nv_bfloat162 p01 = __floats2bfloat162_rn(r0, r1);
+        const __nv_bfloat162 p23 = __floats2bfloat162_rn(r2, r3);
+        packed.x = *reinterpret_cast<const std::uint32_t*>(&p01);
+        packed.y = *reinterpret_cast<const std::uint32_t*>(&p23);
+        store_vec(out + static_cast<std::int64_t>(t) * kConvC + c0, packed);
+        s0 = s1; s1 = s2; s2 = x3;
+    }
+}
+
 // Trailing history after T prefill tokens. Runs after conv_prefill_kernel (stream order), and the
 // initial values are loaded before any store, so state_out may alias state_in.
 __global__ void conv_prefill_state_kernel(const __nv_bfloat16* x, const __nv_bfloat16* state_in,

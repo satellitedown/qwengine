@@ -123,7 +123,7 @@ void test_nvfp4_moe_decode_and_prefill() {
     exp.w2_scale        = static_cast<const uint8_t*>(d_w2_s.p);
     exp.w2_factor       = static_cast<const float*>(d_dfac.p);
 
-    constexpr int kMaxT = 35;
+    constexpr int kMaxT = 280;
     DeviceBuffer d_x(kMaxT * kH * sizeof(__nv_bfloat16));
     DeviceBuffer d_router(kMaxT * kRld * sizeof(float));
     DeviceBuffer d_yshared(kMaxT * kH * sizeof(float));
@@ -279,7 +279,10 @@ void test_nvfp4_moe_decode_and_prefill() {
             std::cout << " decode_rel_rmse=" << max_rel_dec << " dec_vs_pre=" << max_rel_diff;
         }
         std::cout << "\n";
-        require(max_rel_pre < 1.5e-2, "NVFP4 MoE prefill relative RMSE too large");
+        // T <= 256 uses exact BF16 MMA (1.5e-2); T > 256 uses 2-term residual NVFP4 (~0.9% per
+        // GEMM, ~1.7% chained through quadratic SwiGLU).
+        const double pre_tol = (T <= 256) ? 1.5e-2 : 2.5e-2;
+        require(max_rel_pre < pre_tol, "NVFP4 MoE prefill relative RMSE too large");
         if (check_decode) {
             require(max_rel_dec < 5e-3, "NVFP4 MoE decode relative RMSE too large");
             require(max_rel_diff < 1.5e-2, "NVFP4 MoE decode vs prefill mismatch");
@@ -290,6 +293,7 @@ void test_nvfp4_moe_decode_and_prefill() {
     run_case(4, true);
     run_case(8, true);
     run_case(35, false);
+    run_case(280, false);
 }
 
 void test_quantizers() {

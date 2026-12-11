@@ -77,14 +77,25 @@ struct MoePrefillWorkspace {
     std::int32_t* pair_dst   = nullptr;  // [T * 8]
     __nv_bfloat16* act       = nullptr;  // [T * 8][512]
     __nv_bfloat16* down      = nullptr;  // [T * 8][2048]
+    std::uint8_t* fp4_buf    = nullptr;  // dynamic 2-term NVFP4 activation scratch
 };
 
 std::size_t moe_prefill_workspace_bytes(std::int32_t max_tokens);
 MoePrefillWorkspace make_moe_prefill_workspace(void* base, std::int32_t max_tokens);
 
+// Optional fused next-layer GR norm: computes Xn and inj_out straight from the updated X
+// registers inside the MoE combine kernel, avoiding the 128 MiB DRAM re-read of X between layers.
+struct MoeNextGrNorm {
+    const float* hc_norm        = nullptr;  // FP32 [4 * kHidden]
+    const __nv_bfloat16* inject = nullptr;  // BF16 [4][4 * kHidden]
+    __nv_bfloat16* Xn           = nullptr;  // BF16 [T][4 * kHidden]
+    float* inj_out              = nullptr;  // FP32 [T][4] (may alias `inj`)
+};
+
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
-                 cudaEvent_t y_shared_ready = nullptr);
+                 cudaEvent_t y_shared_ready = nullptr,
+                 const MoeNextGrNorm* next_gr = nullptr);
 
 }  // namespace qwengine::kernels

@@ -90,8 +90,9 @@ enum class DenseKind { Fp8Row, Bf16, F32, F32OnePlus };
 
 struct DensePlanItem {
     DenseKind kind;
-    std::int32_t n = 0;
-    std::int32_t k = 0;  // 1 for 1D F32
+    std::int32_t n     = 0;
+    std::int32_t src_n = 0;
+    std::int32_t k     = 0;  // 1 for 1D F32
     std::vector<std::string> srcs;
     bool grup_permute = false;
     std::uint64_t data_off   = 0;
@@ -173,13 +174,15 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         plan.push_back(std::move(it));
     };
     auto add_bf16 = [&](Bf16Weight* dst, std::int32_t n, std::int32_t k,
-                        std::vector<std::string> srcs) {
+                        std::vector<std::string> srcs, std::int32_t padded_n = 0) {
+        const std::int32_t out_n = padded_n > 0 ? padded_n : n;
         DensePlanItem it;
         it.kind       = DenseKind::Bf16;
-        it.n          = n;
+        it.n          = out_n;
+        it.src_n      = n;
         it.k          = k;
         it.srcs       = std::move(srcs);
-        it.data_off   = b.alloc_dense(std::uint64_t(n) * std::uint64_t(k) * sizeof(__nv_bfloat16));
+        it.data_off   = b.alloc_dense(std::uint64_t(out_n) * std::uint64_t(k) * sizeof(__nv_bfloat16));
         it.target_ptr = dst;
         plan.push_back(std::move(it));
     };
@@ -218,7 +221,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     };
     auto add_moe = [&](MoeWeights& m, const std::string& pfx) {
         add_bf16(&m.router, kRouterRows, kHidden,
-                 {pfx + ".gate.weight", pfx + ".shared_expert_gate.weight"});
+                 {pfx + ".gate.weight", pfx + ".shared_expert_gate.weight"}, kRouterStride);
         add_fp8(&m.shared_gate_up, 2 * kSharedInter, kHidden,
                 {pfx + ".shared_expert.gate_proj.weight", pfx + ".shared_expert.up_proj.weight"});
         add_fp8(&m.shared_down, kHidden, kSharedInter, {pfx + ".shared_expert.down_proj.weight"});
@@ -349,10 +352,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             dst->data = reinterpret_cast<const __nv_bfloat16*>(d_base + it.data_off);
             dst->n    = it.n;
             dst->k    = it.k;
-            const std::int64_t elems = std::int64_t(it.n) * it.k;
-            const std::size_t nb     = std::size_t(elems) * sizeof(std::uint16_t);
+            const std::int64_t src_elems = std::int64_t(it.src_n) * it.k;
+            const std::int64_t elems     = std::int64_t(it.n) * it.k;
+            const std::size_t nb         = std::size_t(elems) * sizeof(std::uint16_t);
             tmp_host.resize(std::size_t(elems));
-            read_bf16_concat(model, it.srcs, elems, tmp_host.data(), bytes_read);
+            read_bf16_concat(model, it.srcs, src_elems, tmp_host.data(), bytes_read);
+            if (elems > src_elems) {
+                std::fill(tmp_host.begin() + src_elems, tmp_host.end(), std::uint16_t{0});
+            }
             CUDA_CHECK(cudaMemcpyAsync(d_base + it.data_off, tmp_host.data(), nb,
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));

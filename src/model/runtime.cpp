@@ -220,11 +220,16 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         } else {
             const std::size_t ple_bytes =
                 std::size_t(options_.prefill_chunk) * dims::kPleHeads * ple_store_->row_bytes();
-            ple_buf_ = MappedHostBuffer(ple_bytes);
+            ple_buf_[0] = MappedHostBuffer(ple_bytes);
+            ple_buf_[1] = MappedHostBuffer(ple_bytes);
             ple_store_->start_background_prewarm();
         }
-        input_staging_ = std::make_unique<PinnedHostBuffer>(
-            sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
+        const std::size_t in_bytes =
+            sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64);
+        for (int i = 0; i < 2; ++i) {
+            input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
+            CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
+        }
     } catch (const std::exception& e) {
         const std::string what = e.what();
         if (what.find("out of memory") != std::string::npos ||
@@ -269,6 +274,12 @@ ModelRuntime::~ModelRuntime() {
         if (aux_stream_) {
             cudaStreamSynchronize(aux_stream_);
             cudaStreamDestroy(aux_stream_);
+        }
+        for (auto& ev : stage_done_) {
+            if (ev) {
+                cudaEventDestroy(ev);
+                ev = nullptr;
+            }
         }
         cudaStreamDestroy(stream_);
     }
@@ -360,6 +371,10 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         (hooks && hooks->after_chunk)
             ? std::min(total_end, hooks->min_snapshot_position) - kSwaKeepRing
             : total_end - kSwaKeepRing;
+    if (!hooks) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        stage_slot_ = 0;
+    }
     std::size_t done = 0;
     while (done < tokens.size()) {
         int32_t T =
@@ -373,6 +388,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa);
         done += std::size_t(T);
     }
+    if (!hooks) CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
@@ -380,8 +396,24 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
-    auto* stage = static_cast<int32_t*>(input_staging_->data());
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const bool async_pipe = (hooks == nullptr);
+    const int32_t slot    = async_pipe ? stage_slot_ : 0;
+    if (async_pipe) {
+        stage_slot_ ^= 1;
+        CUDA_CHECK(cudaEventSynchronize(stage_done_[slot]));
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // Gather FP8 PLE rows from host RAM/mmap into this slot while the GPU runs the previous chunk
+    // (skipped completely when the PLE table is VRAM-resident).
+    if (ple_in_vram()) {
+        ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else {
+        ple_store_->gather_tokens(tokens, T, history_, static_cast<uint8_t*>(ple_buf_[slot].data()));
+    }
+
+    auto* stage = static_cast<int32_t*>(input_staging_[slot]->data());
     std::memcpy(stage, tokens, sizeof(int32_t) * std::size_t(T));
     stage[T]     = has_next ? next : 0;
     int32_t* pos = stage + T + 1;
@@ -390,13 +422,8 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
                                cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
                                cudaMemcpyHostToDevice, stream_));
-
-    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1
-    // (skipped completely when the PLE table is VRAM-resident).
-    if (ple_in_vram()) {
-        ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
-    } else {
-        ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+    if (async_pipe && ple_in_vram()) {
+        CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
     }
 
     StepIo io;
@@ -407,6 +434,10 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.last_position = p0 + T - 1;
     io.ple_prev1     = history_.prev1;
     io.ple_prev2     = history_.prev2;
+    if (!ple_in_vram()) {
+        io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
+        if (async_pipe) io.ple_done = stage_done_[slot];
+    }
 
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
@@ -452,7 +483,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (!async_pipe) CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();

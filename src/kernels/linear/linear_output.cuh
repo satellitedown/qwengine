@@ -217,6 +217,32 @@ struct OutGrMix {
                                                  float4 v) const {
         store_group4(row, token, v, preload(row, token));
     }
+    // Emit two adjacent 4-row groups (even `row >> 2`) with 4-byte bf16x2 loads/stores and
+    // overflow-safe 2-ULP sigmoid before immediate BF16 rounding.
+    __device__ __forceinline__ void store_group8(std::int32_t row, std::int32_t token,
+                                                 const float (&v)[8]) const {
+        auto sig_fast = [](float x) -> float {
+            const float e = __expf(-fabsf(x));
+            const float r = __fdividef(1.0f, 1.0f + e);
+            return x >= 0.0f ? r : e * r;
+        };
+        const std::int32_t col  = row >> 2;
+        const __nv_bfloat16* xt = pdl_coherent(xn) + static_cast<std::int64_t>(token) * 4 * dims + col;
+        const float2 x0 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt));
+        const float2 x1 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + dims));
+        const float2 x2 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + 2 * dims));
+        const float2 x3 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + 3 * dims));
+        float s0 = sig_fast(v[0]) * x0.x;
+        s0       = fmaf(sig_fast(v[1]), x1.x, s0);
+        s0       = fmaf(sig_fast(v[2]), x2.x, s0);
+        s0       = fmaf(sig_fast(v[3]), x3.x, s0);
+        float s1 = sig_fast(v[4]) * x0.y;
+        s1       = fmaf(sig_fast(v[5]), x1.y, s1);
+        s1       = fmaf(sig_fast(v[6]), x2.y, s1);
+        s1       = fmaf(sig_fast(v[7]), x3.y, s1);
+        store_vec(data + static_cast<std::int64_t>(token) * dims + col,
+                  pack_bf16x2(0.25f * s0, 0.25f * s1));
+    }
 };
 
 // Emits 8 consecutive finished rows [row, row + 8) of one token through any policy
@@ -229,8 +255,7 @@ __device__ __forceinline__ void emit_rows8(const Output& output, std::int32_t ro
 #pragma unroll
         for (int i = 0; i < 8; ++i) output.store_pair(row + i, token, v[i], paired[i]);
     } else if constexpr (output_row_group<Output>() == 4) {
-        output.store_group4(row, token, make_float4(v[0], v[1], v[2], v[3]));
-        output.store_group4(row + 4, token, make_float4(v[4], v[5], v[6], v[7]));
+        output.store_group8(row, token, v);
     } else if constexpr (output_has_store8<Output>()) {
         output.store8(row, token, v);
     } else {

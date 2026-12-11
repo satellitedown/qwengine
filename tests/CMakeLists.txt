@@ -10,6 +10,7 @@ add_test(NAME nvfp4_moe COMMAND test_nvfp4_moe)
 add_executable(test_ple_and_kernels test_ple_and_kernels.cu)
 qwengine_internal_includes(test_ple_and_kernels)
 target_link_libraries(test_ple_and_kernels PRIVATE
+  qwengine_kernels_qsa
   qwengine_kernels_ple
   qwengine_kernels_gr
   qwengine_kernels_head

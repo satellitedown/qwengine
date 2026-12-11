@@ -60,7 +60,8 @@ inline constexpr int32_t kExperts = 256;
 inline constexpr int32_t kTopK = 8;
 inline constexpr int32_t kExpertInter = 512;
 inline constexpr int32_t kSharedInter = 512;
-inline constexpr int32_t kRouterRows = kExperts + 1;  // router | shared-expert gate
+inline constexpr int32_t kRouterRows   = kExperts + 1;           // router | shared-expert gate
+inline constexpr int32_t kRouterStride = (kRouterRows + 3) & ~3; // 260: 16B-aligned FP32 rows for cuBLASLt
 
 // Per-layer n-gram embedding (PLE), applied before layer 1's attention GR.
 // In RadixArk/Qwen4-35B-A3B-NVFP4, the n-gram table is FP8 E4M3: 16 heads x 128 dims = 2048 B/token.

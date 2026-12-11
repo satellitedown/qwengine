@@ -75,7 +75,7 @@ struct QsaWeights {
 };
 
 struct MoeWeights {
-    Bf16Weight router;         // [257, 2048] = router | shared gate
+    Bf16Weight router;         // [260, 2048] = router | shared gate | 3 zero-pad rows
     Fp8Weight shared_gate_up;  // [1024, 2048]
     Fp8Weight shared_down;     // [2048, 512]
 };

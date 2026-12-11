@@ -153,6 +153,7 @@ const std::array kEntries{
     // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
     // reuse, identical KS=8 FP32 reduction).
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
+    Bf16Entry{260, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
     Bf16Entry{640, 2048, S, launch_gemv<2, 1, 8, S, 1>, nullptr},
     // DFlash2 projections (selector hidden_projection + BF16 validation copies).

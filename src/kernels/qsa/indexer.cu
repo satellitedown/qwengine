@@ -454,7 +454,7 @@ __global__ __launch_bounds__(kDecodeScoreWarps * 32) void indexer_score_decode_k
 constexpr int kSelectThreads = 512;
 constexpr int kSelectWarps   = kSelectThreads / 32;
 constexpr int kCandidates    = 4096;
-constexpr int kSelectBatch   = 8;  // independent loads in flight per thread
+constexpr int kSelectBatch   = 4;  // independent float4 loads/thread; keeps <=64 regs for 2 CTAs/SM
 
 constexpr int kBitmapWords      = 2048;  // ascending emission: one window = 65536 block ids
 constexpr int kCandPerThread   = kCandidates / kSelectThreads;
@@ -462,14 +462,22 @@ constexpr int kCandPerThread   = kCandidates / kSelectThreads;
 struct SelectShared {
     int histogram[256];
     int digit[3];
-    std::uint32_t sample[kSelectThreads];
-    std::uint32_t cand_key[kCandidates];  // [0, cand_count) in arbitrary order
-    int cand_id[kCandidates];             // taken candidates keep their id, the rest -1 (emission)
     int cand_count;
-    unsigned bitmap[kBitmapWords];
-    int warp_count[kSelectWarps + 1];
-    int warp_gt[kSelectWarps];
-    int warp_eq[kSelectWarps];
+    union {
+        std::uint32_t cand_key[kCandidates];  // [0, cand_count)
+        unsigned bitmap[kBitmapWords];        // aliased after cand_key is dead (post-take[])
+    };
+    union {
+        int cand_id[kCandidates];             // [0, cand_count)
+        std::uint32_t sample[kSelectThreads]; // aliased before compaction writes cand_id
+    };
+    union {
+        int warp_count[kSelectWarps + 1];
+        struct {
+            int warp_gt[kSelectWarps];
+            int warp_eq[kSelectWarps];
+        };
+    };
 };
 
 // Result of an MSB-first radix select for the `want`-th largest of n keys: keys whose masked value
@@ -543,7 +551,7 @@ __device__ RadixResult radix_select(int want, Visit visit, SelectShared& sh) {
     return r;
 }
 
-__global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
+__global__ __launch_bounds__(kSelectThreads, 2) void indexer_select_kernel(
     const float* __restrict__ scores, std::int32_t max_blocks, std::int32_t ld,
     const std::int32_t* __restrict__ positions, std::int32_t* __restrict__ selected,
     std::int32_t* __restrict__ counts) {
@@ -569,59 +577,135 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
     auto global_key   = [&](int i) -> std::uint32_t { return ordered_score_bits(row[i]); };
     const unsigned lower_lanes = (1u << lane) - 1u;
 
-    // ---- Threshold from samples (every score is a candidate when they all fit).
-    std::uint32_t threshold = 0;
-    if (nb > kCandidates) {
-        sh.sample[thread] = global_key(static_cast<int>((static_cast<std::int64_t>(thread) * nb) / kSelectThreads));
+    // ---- Fast direct path when all scores fit in shared memory (nb <= kCandidates):
+    // store keys indexed directly by block id, radix-select in SMEM, and emit strictly ascending
+    // via warp-segment ballots (zero atomics, zero cand_id array, zero bitmap).
+    const int vectors = (nb + 3) / 4;
+    if (nb <= kCandidates) {
+        for (int vi = thread; vi < vectors; vi += kSelectThreads) {
+            const float4 v = load_vec<float4>(row + 4 * vi);
+            const int i0   = 4 * vi;
+            if (i0 < nb) sh.cand_key[i0] = ordered_score_bits(v.x);
+            if (i0 + 1 < nb) sh.cand_key[i0 + 1] = ordered_score_bits(v.y);
+            if (i0 + 2 < nb) sh.cand_key[i0 + 2] = ordered_score_bits(v.z);
+            if (i0 + 3 < nb) sh.cand_key[i0 + 3] = ordered_score_bits(v.w);
+        }
         __syncthreads();
-        const int rank = min(kSelectThreads, static_cast<int>((2LL * qsa::kTopBlocks * kSelectThreads + nb - 1) / nb) + 8);
-        threshold = radix_select(rank, [&](auto&& fn) { fn(sh.sample[thread], true); }, sh).prefix;
+        const RadixResult r = radix_select(
+            qsa::kTopBlocks,
+            [&](auto&& fn) {
+                for (int base = 0; base < nb; base += kSelectThreads) {
+                    const int i = base + thread;
+                    fn(i < nb ? sh.cand_key[i] : 0u, i < nb);
+                }
+            },
+            sh);
+        const int segment = (((nb + kSelectWarps - 1) / kSelectWarps) + 31) & ~31;
+        const int begin   = warp * segment;
+        const int end     = min(nb, begin + segment);
+        unsigned gt_mask = 0u, eq_mask = 0u;
+        int gt = 0, eq = 0;
+        for (int step = 0, base = begin; base < end; ++step, base += 32) {
+            const int i           = base + lane;
+            const std::uint32_t k = i < end ? (sh.cand_key[i] & r.mask) : 0u;
+            const bool is_gt      = i < end && k > r.prefix;
+            const bool is_eq      = i < end && k == r.prefix;
+            if (is_gt) gt_mask |= 1u << step;
+            if (is_eq) eq_mask |= 1u << step;
+            gt += __popc(__ballot_sync(kFullWarpMask, is_gt));
+            eq += __popc(__ballot_sync(kFullWarpMask, is_eq));
+        }
+        if (lane == 0) {
+            sh.warp_gt[warp] = gt;
+            sh.warp_eq[warp] = eq;
+        }
+        __syncthreads();
+        int eq_rank = 0, slot = 0;
+        for (int w = 0; w < warp; ++w) {
+            slot += sh.warp_gt[w] + min(sh.warp_eq[w], max(0, r.want - eq_rank));
+            eq_rank += sh.warp_eq[w];
+        }
+        for (int step = 0, base = begin; base < end; ++step, base += 32) {
+            const int i            = base + lane;
+            const bool is_gt       = (gt_mask >> step) & 1u;
+            const bool is_eq       = (eq_mask >> step) & 1u;
+            const unsigned eq_bits = __ballot_sync(kFullWarpMask, is_eq);
+            const bool take =
+                is_gt || (is_eq && eq_rank + __popc(eq_bits & lower_lanes) < r.want);
+            const unsigned bits = __ballot_sync(kFullWarpMask, take);
+            if (take) out[slot + __popc(bits & lower_lanes)] = i;
+            slot += __popc(bits);
+            eq_rank += __popc(eq_bits);
+        }
+        return;
     }
 
-    // ---- Compact the candidates (key >= threshold) into the shared list.
+    // ---- Threshold from samples for nb > kCandidates.
+    sh.sample[thread] =
+        global_key(static_cast<int>((static_cast<std::int64_t>(thread) * nb) / kSelectThreads));
+    __syncthreads();
+    const int rank =
+        min(kSelectThreads, static_cast<int>((2LL * qsa::kTopBlocks * kSelectThreads + nb - 1) / nb) + 8);
+    const std::uint32_t threshold =
+        radix_select(rank, [&](auto&& fn) { fn(sh.sample[thread], true); }, sh).prefix;
+
+    // ---- Compact the candidates (key >= threshold) into the shared list using per-lane bitmask
+    // + single warp prefix sum (replaces 64 ballot_syncs/batch with 5 shfl_up + sparse scatter).
     if (thread == 0) sh.cand_count = 0;
     __syncthreads();
-    // Rows are padded to a multiple of 4 floats: lane loads 4 consecutive scores per access.
-    const int vectors = (nb + 3) / 4;
     for (int base = warp * 32; base < vectors; base += kSelectThreads * kSelectBatch) {
         float4 v[kSelectBatch];
+        unsigned take_mask = 0u;
 #pragma unroll
         for (int j = 0; j < kSelectBatch; ++j) {
             const int vi = base + j * kSelectThreads + lane;
             v[j]         = vi < vectors ? load_vec<float4>(row + 4 * vi) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const int i0 = 4 * vi;
+            if (i0 < nb && ordered_score_bits(v[j].x) >= threshold) take_mask |= 1u << (4 * j + 0);
+            if (i0 + 1 < nb && ordered_score_bits(v[j].y) >= threshold) take_mask |= 1u << (4 * j + 1);
+            if (i0 + 2 < nb && ordered_score_bits(v[j].z) >= threshold) take_mask |= 1u << (4 * j + 2);
+            if (i0 + 3 < nb && ordered_score_bits(v[j].w) >= threshold) take_mask |= 1u << (4 * j + 3);
         }
-        // Count the batch's candidates (one shared atomic reserves the warp's slots), then write.
-        int batch = 0;
+        const int my_cnt = __popc(take_mask);
+        int inclusive    = my_cnt;
 #pragma unroll
-        for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi     = base + j * kSelectThreads + lane;
-            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int i = 4 * vi + k;
-                batch += __popc(__ballot_sync(kFullWarpMask, i < nb && ordered_score_bits(e[k]) >= threshold));
-            }
+        for (int off = 1; off < 32; off <<= 1) {
+            const int prev = __shfl_up_sync(kFullWarpMask, inclusive, off);
+            if (lane >= off) inclusive += prev;
         }
-        if (batch == 0) continue;
-        int slot = 0;
-        if (lane == 0) slot = atomicAdd(&sh.cand_count, batch);
-        slot = __shfl_sync(kFullWarpMask, slot, 0);
+        const int warp_total = __shfl_sync(kFullWarpMask, inclusive, 31);
+        if (warp_total == 0) continue;
+        int warp_base = 0;
+        if (lane == 31) warp_base = atomicAdd(&sh.cand_count, warp_total);
+        warp_base = __shfl_sync(kFullWarpMask, warp_base, 31);
+        int own   = warp_base + inclusive - my_cnt;
+        if (take_mask != 0u && own < kCandidates) {
 #pragma unroll
-        for (int j = 0; j < kSelectBatch; ++j) {
-            const int vi     = base + j * kSelectThreads + lane;
-            const float e[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int i            = 4 * vi + k;
-                const std::uint32_t kv = ordered_score_bits(e[k]);
-                const bool take        = i < nb && kv >= threshold;
-                const unsigned bits    = __ballot_sync(kFullWarpMask, take);
-                const int own          = slot + __popc(bits & lower_lanes);
-                if (take && own < kCandidates) {
-                    sh.cand_key[own] = kv;
-                    sh.cand_id[own]  = i;
+            for (int j = 0; j < kSelectBatch; ++j) {
+                const unsigned m = (take_mask >> (4 * j)) & 0xFu;
+                if (m != 0u) {
+                    const int i0 = 4 * (base + j * kSelectThreads + lane);
+                    if ((m & 1u) && own < kCandidates) {
+                        sh.cand_key[own] = ordered_score_bits(v[j].x);
+                        sh.cand_id[own]  = i0;
+                        ++own;
+                    }
+                    if ((m & 2u) && own < kCandidates) {
+                        sh.cand_key[own] = ordered_score_bits(v[j].y);
+                        sh.cand_id[own]  = i0 + 1;
+                        ++own;
+                    }
+                    if ((m & 4u) && own < kCandidates) {
+                        sh.cand_key[own] = ordered_score_bits(v[j].z);
+                        sh.cand_id[own]  = i0 + 2;
+                        ++own;
+                    }
+                    if ((m & 8u) && own < kCandidates) {
+                        sh.cand_key[own] = ordered_score_bits(v[j].w);
+                        sh.cand_id[own]  = i0 + 3;
+                        ++own;
+                    }
                 }
-                slot += __popc(bits);
             }
         }
     }
@@ -671,8 +755,9 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
         constexpr int kWordsPerThread = kBitmapWords / kSelectThreads;
         constexpr int kWindow         = kBitmapWords * 32;
         int emitted = 0;
-        for (int window = 0; window < nb; window += kWindow) {
-            for (int i = thread; i < kBitmapWords; i += kSelectThreads) sh.bitmap[i] = 0u;
+        for (int window = 0; window < nb && emitted < qsa::kTopBlocks; window += kWindow) {
+            const int win_words = min(kBitmapWords, (nb - window + 31) >> 5);
+            for (int i = thread; i < win_words; i += kSelectThreads) sh.bitmap[i] = 0u;
             __syncthreads();
             for (int c = thread; c < candidates; c += kSelectThreads) {
                 const int id = sh.cand_id[c] - window;
@@ -680,10 +765,12 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
             }
             __syncthreads();
             unsigned words[kWordsPerThread];
-            int bits = 0;
+            int bits        = 0;
+            const int wbase = thread * kWordsPerThread;
 #pragma unroll
             for (int k = 0; k < kWordsPerThread; ++k) {
-                words[k] = sh.bitmap[thread * kWordsPerThread + k];
+                const int wi = wbase + k;
+                words[k]     = wi < win_words ? sh.bitmap[wi] : 0u;
                 bits += __popc(words[k]);
             }
             int inclusive = bits;
@@ -701,12 +788,12 @@ __global__ __launch_bounds__(kSelectThreads) void indexer_select_kernel(
                 unsigned word = words[k];
                 while (word != 0u) {
                     const int b = __ffs(word) - 1;
-                    out[slot++] = window + (thread * kWordsPerThread + k) * 32 + b;
+                    out[slot++] = window + (wbase + k) * 32 + b;
                     word &= word - 1u;
                 }
             }
             for (int w = 0; w < kSelectWarps; ++w) emitted += sh.warp_count[w];
-            __syncthreads();  // warp_count and the bitmap are reused by the next window
+            if (emitted < qsa::kTopBlocks && window + kWindow < nb) __syncthreads();
         }
         return;
     }

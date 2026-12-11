@@ -822,11 +822,11 @@ private:
             const int32_t cnt = b - a;
             const int32_t off = a - pos0;
             const float* gate = apply_shared_gate
-                                    ? (rt_.ws().router + std::size_t(off) * kRouterRows + kExperts)
+                                    ? (rt_.ws().router + std::size_t(off) * kRouterStride + kExperts)
                                     : nullptr;
             auto* xf = static_cast<float*>(d_x_f32.p);
             qwengine::ablate::bf16_to_f32_rows(x_dev + std::size_t(off) * std::size_t(K), xf, cnt, K,
-                                               gate, kRouterRows, rt_.stream());
+                                               gate, kRouterStride, rt_.stream());
             float* cov_p = static_cast<float*>(d_cov.p) + std::size_t(slot) * kk;
             float* sum_p = static_cast<float*>(d_sum.p) + std::size_t(slot) * std::size_t(K);
             cublas_check(cublasSgemm(cublas_, CUBLAS_OP_N, CUBLAS_OP_T, K, K, cnt, &one, xf, K, xf, K,
@@ -944,7 +944,7 @@ private:
                 if (use_gate) {
                     float g_logit = 0.0f;
                     CUDA_CHECK(cudaMemcpy(&g_logit,
-                                          rt_.ws().router + std::size_t(loc) * kRouterRows + kExperts,
+                                          rt_.ws().router + std::size_t(loc) * kRouterStride + kExperts,
                                           sizeof(float), cudaMemcpyDeviceToHost));
                     scale = 1.0f / (1.0f + std::exp(-g_logit));
                 }
@@ -1060,7 +1060,7 @@ private:
         } else if (target == "router") {
             sp.is_fp8 = false;
             sp.bf16   = L.moe.router;
-            sp.n      = sp.bf16.n;
+            sp.n      = kRouterRows;
             sp.k      = sp.bf16.k;
             sp.safetensor_keys = {pfx + "mlp.gate.weight", pfx + "mlp.shared_expert_gate.weight"};
         } else {

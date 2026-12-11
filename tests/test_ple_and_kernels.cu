@@ -7,6 +7,7 @@
 #include "kernels/head/head.h"
 #include "kernels/linear/linear.h"
 #include "kernels/ple/ple.h"
+#include "kernels/qsa/qsa.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -446,6 +447,80 @@ void test_ple_int4_dequant() {
     require(rel_rmse < 0.09, "ple_dequant_int4 rel_rmse too high");
 }
 
+void test_indexer_select_exact() {
+    // Exact CPU-oracle test across all indexer_select_kernel paths:
+    //   nb <= 512 (dense), 513..4096 (direct SMEM), 4097..16384 (compacted single-window),
+    //   and 70000 (compacted multi-window >65536), including exact score ties.
+    constexpr int kMaxBlocks = 70000;
+    constexpr int kIdxHeads  = 4;
+    constexpr int kIdxDim    = 128;
+    constexpr int kTopBlocks = 512;
+
+    std::vector<__nv_bfloat16> h_bk(std::size_t(kMaxBlocks) * kIdxDim, __float2bfloat16_rn(0.0f));
+    std::vector<float> exact_score(kMaxBlocks, 0.0f);
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int> bucket_dist(0, 63);  // force dense exact ties!
+    for (int b = 0; b < kMaxBlocks; ++b) {
+        // Discrete positive BF16 values -> exact score = val (when q_idx[h=0, d=0] = 1).
+        const float val = static_cast<float>(1 + bucket_dist(rng)) * 0.25f +
+                          ((b % 97 == 0) ? 32.0f : 0.0f);
+        const __nv_bfloat16 bf = __float2bfloat16_rn(val);
+        h_bk[std::size_t(b) * kIdxDim + 0] = bf;
+        exact_score[b] = __bfloat162float(bf);
+    }
+
+    const std::vector<int> test_nbs = {128, 512, 513, 1024, 4096, 4097, 16384, 70000};
+    const int T = static_cast<int>(test_nbs.size());
+    std::vector<__nv_bfloat16> h_q(std::size_t(T) * kIdxHeads * kIdxDim, __float2bfloat16_rn(0.0f));
+    std::vector<int32_t> h_pos(T);
+    for (int t = 0; t < T; ++t) {
+        h_q[std::size_t(t) * kIdxHeads * kIdxDim + 0] = __float2bfloat16_rn(1.0f);
+        h_pos[t] = test_nbs[t] * 4 - 1;
+    }
+
+    DeviceBuffer d_bk(h_bk.size() * 2), d_q(h_q.size() * 2), d_pos(h_pos.size() * 4);
+    DeviceBuffer d_sel(std::size_t(T) * kTopBlocks * 4), d_cnt(std::size_t(T) * 4);
+    const std::size_t ws_bytes = indexer_score_workspace_bytes(T, kMaxBlocks);
+    DeviceBuffer d_ws(ws_bytes);
+    CUDA_CHECK(cudaMemcpy(d_bk.p, h_bk.data(), d_bk.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_q.p, h_q.data(), d_q.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos.p, h_pos.data(), d_pos.bytes, cudaMemcpyHostToDevice));
+
+    indexer_score_topk(static_cast<const __nv_bfloat16*>(d_q.p),
+                       static_cast<const __nv_bfloat16*>(d_bk.p),
+                       static_cast<const int32_t*>(d_pos.p), T, kMaxBlocks,
+                       d_ws.p, d_ws.bytes,
+                       static_cast<int32_t*>(d_sel.p),
+                       static_cast<int32_t*>(d_cnt.p), nullptr);
+    std::vector<int32_t> h_sel(std::size_t(T) * kTopBlocks), h_cnt(T);
+    CUDA_CHECK(cudaMemcpy(h_sel.data(), d_sel.p, d_sel.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_cnt.data(), d_cnt.p, d_cnt.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (int t = 0; t < T; ++t) {
+        const int nb   = test_nbs[t];
+        const int want = std::min(kTopBlocks, nb);
+        require(h_cnt[t] == want, "indexer_select count mismatch");
+        std::vector<int> ids(nb);
+        for (int b = 0; b < nb; ++b) ids[b] = b;
+        std::nth_element(ids.begin(), ids.begin() + want, ids.end(), [&](int a, int b) {
+            return exact_score[a] != exact_score[b] ? exact_score[a] > exact_score[b] : a < b;
+        });
+        ids.resize(want);
+        std::sort(ids.begin(), ids.end());
+        for (int i = 0; i < want; ++i) {
+            if (h_sel[std::size_t(t) * kTopBlocks + i] != ids[i]) {
+                std::cerr << "indexer_select mismatch nb=" << nb << " i=" << i
+                          << " got=" << h_sel[std::size_t(t) * kTopBlocks + i]
+                          << " want=" << ids[i] << "\n";
+                std::exit(1);
+            }
+        }
+    }
+    std::cout << "  indexer_select_exact: 8/8 nb regimes (128..70000 w/ dense ties) bit-exact\n";
+}
+
+
 }  // namespace
 
 int main() {
@@ -456,6 +531,7 @@ int main() {
     test_ple_gather_dequant_device();
     test_warp_bitonic_sampling();
     test_gr_norm_down_equivalence();
+    test_indexer_select_exact();
     std::cout << "PASS\n";
     return 0;
 }
