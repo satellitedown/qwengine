@@ -80,6 +80,10 @@ struct SpeculativeOptions {
     // Upper bounds per source: MTP 1..3 drafts, prompt lookup 1..7 drafts. Zero = source maximum.
     std::uint32_t max_mtp_drafts    = 0;
     std::uint32_t max_lookup_drafts = 0;
+    // DFlash2 under backend=Auto: every Nth decision that has drafter drafts but picks lookup or
+    // plain decode runs a full drafter block instead, so a drafter whose acceptance estimate fell
+    // is measured again rather than skipped for the rest of the process. Zero = off.
+    std::uint32_t dflash_reprobe_interval = 32;
     // Opt-in FLy entropy-gated relaxed verification (0 = strictly lossless default).
     float relaxed_tau     = 0.0F;
     float relaxed_entropy = 1.2F;

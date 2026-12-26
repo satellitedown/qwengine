@@ -789,8 +789,11 @@ void Engine::Impl::start_runtime() {
                              : static_cast<int>(std::min<std::uint32_t>(
                                    options.speculative.max_lookup_drafts,
                                    engine::SpeculationController::kMaxLookupDrafts));
+    const int reprobe = static_cast<int>(std::min<std::uint32_t>(
+        options.speculative.dflash_reprobe_interval,
+        static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
     controller_ = std::make_unique<engine::SpeculationController>(
-        to_mode(options.speculative.backend), max_mtp, max_look);
+        to_mode(options.speculative.backend), max_mtp, max_look, reprobe);
     std::uint32_t snapshot_slots = options.snapshots;
     int integrated               = 0;
     if (snapshot_slots == EngineOptions{}.snapshots &&

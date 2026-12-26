@@ -119,7 +119,7 @@ class SpeculationController {
   static constexpr double kProbeBudget = 0.004;  // share of throughput probes may cost
 
   explicit SpeculationController(SpeculationMode mode, int max_mtp = kMaxMtpDrafts,
-                                 int max_lookup = kMaxLookupDrafts);
+                                 int max_lookup = kMaxLookupDrafts, int dflash_reprobe = 0);
 
   // Chooses the source and draft count for the next round. `*_available` are the drafts the
   // sources can supply now; `lookup_token_prob` is PromptLookup's per-token probability
@@ -200,6 +200,12 @@ class SpeculationController {
   int since_probe_ = 0;
   bool probe_wider_ = false;  // the direction the next probe tries first
   uint64_t probes_ = 0;
+  // DFlash2 under Auto: true when this decision has drafts, skipped the drafter, and is the Nth
+  // such one in a row since the last re-probe. Counts decisions only, never draft content, so
+  // sampled output stays exact.
+  bool reprobe_due(bool dflash_mode, int kmtp, SpecSource chosen);
+  int dflash_reprobe_ = 0;  // re-probe interval (0 = off)
+  int since_reprobe_ = 0;   // decisions with drafts that skipped the drafter, since the last one
 };
 
 }  // namespace qwengine::engine

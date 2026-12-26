@@ -486,6 +486,121 @@ void test_anthropic_messages_adapter() {
     std::cout << "  anthropic_messages ok\n";
 }
 
+// Auto mode with a DFlash2 drafter: a hard stretch drags the drafter's acceptance estimate down
+// until plain decode wins ("parked"). Without re-probes it is never chosen again; with them it is
+// measured every Nth skipped decision and comes back once it does well.
+void test_dflash_reprobe() {
+    using engine::SpecDecision;
+    using engine::SpecSource;
+    using engine::SpeculationController;
+    constexpr int kBlock = SpeculationController::kMaxDflashDrafts;
+    // One engine round: decide, then report what the step did, as the decode loop does.
+    const auto round = [](SpeculationController& c, int drafter_drafts, int drafter_accepts,
+                          int lookup_drafts = 0, float lookup_prob = 0.0F) {
+        const SpecDecision d = c.decide(drafter_drafts, lookup_drafts, lookup_prob);
+        if (d.source == SpecSource::Mtp) c.record_mtp_outcome(d.k, drafter_accepts);
+        if (d.source == SpecSource::Lookup) c.record_lookup_outcome(0, d.k, d.k);
+        if (d.source == SpecSource::None) c.record_plain_round();
+        c.record_step(d.width(), c.step_latency(d.width()), 0.0);
+        return d;
+    };
+    // The drafter runs and accepts nothing until the controller stops choosing it.
+    const auto park = [&](SpeculationController& c) {
+        for (int i = 0; i < 1000; ++i) {
+            if (round(c, kBlock, 0).source != SpecSource::Mtp) return;
+        }
+        require(false, "drafter parks after a stretch of rejected blocks");
+    };
+
+    {  // Off: parked for good, even though every block would now be accepted in full.
+        SpeculationController c(engine::SpeculationMode::Auto, kBlock, kBlock, /*reprobe=*/0);
+        park(c);
+        for (int i = 0; i < 10000; ++i) {
+            require(round(c, kBlock, kBlock).source != SpecSource::Mtp, "off: never re-probes");
+        }
+        require(c.probes() == 0, "off: no probes");
+    }
+
+    constexpr int kN = 32;
+    SpeculationController c(engine::SpeculationMode::Auto, kBlock, kBlock, kN);
+    park(c);  // the decision that parked is the first skipped one
+    int skipped = 1;
+    // Still bad: a full block on exactly every Nth skipped decision, and it stays parked.
+    for (int i = 0; i < 100 * kN; ++i) {
+        const SpecDecision d = round(c, kBlock, 0);
+        if (d.source == SpecSource::Mtp) {
+            require(skipped == kN - 1 && d.probe && d.k == kBlock, "re-probe on every Nth skip");
+            skipped = 0;
+        } else {
+            require(++skipped < kN, "no N skipped decisions in a row");
+        }
+    }
+    require(c.probes() == 100, "100 re-probes in 100 N decisions");
+    // Decisions without drafter drafts (e.g. after injected control tokens) do not count.
+    for (int i = skipped; i < kN - 1; ++i) round(c, kBlock, 0);
+    for (int i = 0; i < 100; ++i) {
+        require(round(c, 0, 0).source == SpecSource::None, "no drafts: plain decode");
+    }
+    const SpecDecision due = round(c, kBlock, kBlock);
+    require(due.source == SpecSource::Mtp && due.probe, "re-probe due after N - 1 skips");
+    // Good again: within a few re-probes the drafter wins on its own value.
+    bool back = false;
+    for (int i = 0; i < 5 * kN && !back; ++i) {
+        const SpecDecision d = round(c, kBlock, kBlock);
+        back = d.source == SpecSource::Mtp && !d.probe;
+    }
+    require(back, "un-parks once full blocks are accepted");
+    for (int i = 0; i < 1000; ++i) {
+        const SpecDecision d = round(c, kBlock, kBlock);
+        require(d.source == SpecSource::Mtp && !d.probe && d.k == kBlock, "stays un-parked");
+    }
+
+    {  // Lookup winning on a healthy drafter: the same rule, every Nth decision.
+        SpeculationController h(engine::SpeculationMode::Auto, kBlock, kBlock, kN);
+        for (int i = 1; i <= 10 * kN; ++i) {
+            const SpecDecision d = round(h, kBlock, kBlock, kBlock, 0.95F);
+            require((d.source == SpecSource::Mtp) == (i % kN == 0), "lookup: every Nth decision");
+        }
+    }
+    {  // On by default; --spec-reprobe 0 turns it off.
+        EngineOptions opts;
+        require(opts.speculative.dflash_reprobe_interval == 32, "re-probe default 32");
+        const serve::RequireValue zero = [](const char*) { return "0"; };
+        require(serve::parse_engine_flag("--spec-reprobe", zero, opts) &&
+                    opts.speculative.dflash_reprobe_interval == 0,
+                "--spec-reprobe 0");
+    }
+    {  // Not DFlash2 (MTP, 3 drafts): the setting changes nothing.
+        SpeculationController a(engine::SpeculationMode::Auto, 3, kBlock, kN);
+        SpeculationController b(engine::SpeculationMode::Auto, 3, kBlock, 0);
+        for (int i = 0; i < 2000; ++i) {
+            const int accepts = i % 7 == 0 ? 0 : 2;
+            const SpecDecision da = round(a, 3, accepts, i % 3 == 0 ? 4 : 0, 0.5F);
+            const SpecDecision db = round(b, 3, accepts, i % 3 == 0 ? 4 : 0, 0.5F);
+            require(da.source == db.source && da.k == db.k && da.probe == db.probe,
+                    "MTP decisions unchanged");
+        }
+    }
+    {  // Batched steps follow the same rule: parked without it, back with it.
+        for (const int n : {0, kN}) {
+            SpeculationController b(engine::SpeculationMode::Auto, kBlock, kBlock, n);
+            park(b);
+            int drafter = 0;
+            for (int i = 0; i < 1000; ++i) {
+                const SpecDecision d = b.decide_batched(kBlock, kBlock, 0, 0.0F, {}, {});
+                if (d.source == SpecSource::Mtp) {
+                    ++drafter;
+                    b.record_mtp_outcome(d.k, kBlock);
+                } else {
+                    b.record_plain_round();
+                }
+            }
+            require(n == 0 ? drafter == 0 : drafter > 500, "batched: comes back only with re-probes");
+        }
+    }
+    std::cout << "  dflash re-probe ok\n";
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -736,6 +851,7 @@ int main() {
     test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
     test_mrope_delta_tracking();
+    test_dflash_reprobe();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;
