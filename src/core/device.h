@@ -28,7 +28,7 @@ inline bool current_device_supports_fp8_mma() noexcept {
     return current_device_compute_capability() >= 89;
 }
 inline bool current_device_supports_nvfp4_mma() noexcept {
-    return current_device_compute_capability() >= 100;
+    return current_device_compute_capability() >= 120;
 }
 
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device
