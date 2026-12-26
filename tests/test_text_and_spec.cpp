@@ -486,6 +486,41 @@ void test_anthropic_messages_adapter() {
     std::cout << "  anthropic_messages ok\n";
 }
 
+// Tools reach the chat template as the caller sent them: key order kept, nothing added.
+void test_tool_render_as_sent() {
+    const std::string plain =
+        R"({"type":"function","function":{"description":"Get the weather","name":"get_weather",)"
+        R"("parameters":{"type":"object","properties":{"city":{"type":"string"}},)"
+        R"("required":["city"]}}})";
+    const std::string with_strict =
+        R"({"type":"function","function":{"description":"Send mail","name":"send",)"
+        R"("parameters":{"properties":{"to":{"type":"string"}},"type":"object"},"strict":false}})";
+    const auto body = serve::RequestJson::parse(
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[)" + plain + "," +
+        with_strict + "]}");
+    const auto request   = serve::parse_chat_completion_request(body, serve::RequestLimits{});
+    const auto semantics = serve::resolve_prompt_semantics(request.generation, serve::ServeOptions{});
+    const auto input     = serve::to_prompt_input(request.generation, semantics);
+    require(input.options.tool_jsons.size() == 2, "two tools rendered");
+    require(input.options.tool_jsons[0] == plain, "tool without strict renders as sent");
+    require(input.options.tool_jsons[0].find("strict") == std::string::npos,
+            "no strict added to a tool sent without it");
+    require(input.options.tool_jsons[1] == with_strict, "tool with strict renders as sent");
+
+    // A ToolDefinition built without the original object keeps the rebuilt rendering.
+    serve::GenerationRequest built = request.generation;
+    built.tools.resize(1);
+    built.tools[0].function_json.clear();
+    const auto rebuilt = serve::to_prompt_input(built, semantics);
+    require(rebuilt.options.tool_jsons.size() == 1 &&
+                rebuilt.options.tool_jsons[0] ==
+                    R"({"type":"function","function":{"name":"get_weather","parameters":)"
+                    R"({"type":"object","properties":{"city":{"type":"string"}},)"
+                    R"("required":["city"]},"strict":false,"description":"Get the weather"}})",
+            "fallback rebuild unchanged");
+    std::cout << "  tool render as sent ok\n";
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -736,6 +771,7 @@ int main() {
     test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
     test_mrope_delta_tracking();
+    test_tool_render_as_sent();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

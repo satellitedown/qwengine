@@ -99,6 +99,12 @@ std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& requ
 
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
+    // The caller's function object, as sent: the chat template then shows the model the tools
+    // block the reference template renders for the same request. The rebuild below moves
+    // description last and adds "strict": false.
+    if (!tool.function_json.empty()) {
+        return Json{{"type", "function"}, {"function", Json::parse(tool.function_json)}}.dump();
+    }
     Json schema = Json::parse(tool.input_schema_json);
     Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", false}};
     if (!tool.description.empty()) { function["description"] = tool.description; }

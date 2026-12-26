@@ -599,6 +599,8 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                     "tools", "strict_tools_not_supported");
             }
         }
+        // Json is ordered_json, so the dump keeps the caller's key order.
+        tool.function_json = function.dump();
         output.tools.push_back(std::move(tool));
     }
 }

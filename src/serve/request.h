@@ -54,6 +54,9 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string input_schema_json;
+    // The caller's function object as sent (key order kept). When set, the prompt renders it
+    // instead of a rebuild from the fields above.
+    std::string function_json;
 };
 
 struct ToolCall {
