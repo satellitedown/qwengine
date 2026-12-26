@@ -486,6 +486,25 @@ void test_anthropic_messages_adapter() {
     std::cout << "  anthropic_messages ok\n";
 }
 
+// Chat completions take a per-request thinking limit; without one the server default stays.
+void test_chat_thinking_budget() {
+    const auto parse = [](const std::string& extra) {
+        const auto body = serve::RequestJson::parse(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}])" + extra + "}");
+        return serve::parse_chat_completion_request(body, serve::RequestLimits{})
+            .generation.thinking_budget;
+    };
+    require(!parse("").has_value(), "absent: server default");
+    require(!parse(R"(,"thinking_budget":null)").has_value(), "null: server default");
+    require(parse(R"(,"thinking_budget":200)") == 200U, "200 is kept");
+    for (const char* bad : {R"(,"thinking_budget":0)", R"(,"thinking_budget":-1)"}) {
+        bool threw = false;
+        try { (void)parse(bad); } catch (const std::exception&) { threw = true; }
+        require(threw, "a limit below 1 is rejected");
+    }
+    std::cout << "  chat thinking_budget ok\n";
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -736,6 +755,7 @@ int main() {
     test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
     test_mrope_delta_tracking();
+    test_chat_thinking_budget();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;
