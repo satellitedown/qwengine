@@ -378,6 +378,14 @@ std::string encode_json_string(std::string_view value) { return Json(std::string
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
+        // A bare null (any case) is JSON null, not the string "null": the model writes it for an
+        // argument it leaves unset. The cost: a string argument cannot be the bare word null.
+        if (ascii_case_equal(trim_format_whitespace(framed), "null")) {
+            return {.disposition = admits_type(types, SchemaType::Null)
+                                       ? ParameterNormalization::Emitted
+                                       : ParameterNormalization::SchemaMismatch,
+                    .json_value  = "null"};
+        }
         return {.json_value = encode_json_string(framed)};
     }
 
