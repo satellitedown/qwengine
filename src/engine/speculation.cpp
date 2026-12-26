@@ -43,10 +43,12 @@ const char* to_string(SpecSource s) {
   return "?";
 }
 
-SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup)
+SpeculationController::SpeculationController(SpeculationMode mode, int max_mtp, int max_lookup,
+                                             int dflash_reprobe)
     : mode_(mode),
       max_mtp_(std::clamp(max_mtp, 0, kMaxModelDrafts)),
-      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)) {
+      max_lookup_(std::clamp(max_lookup, 0, kMaxLookupDrafts)),
+      dflash_reprobe_(std::max(dflash_reprobe, 0)) {
   if (mode_ == SpeculationMode::DFlash || max_mtp_ > kMaxMtpDrafts) {
     mtp_accept_ = kDflashAcceptance;
   }
@@ -131,6 +133,16 @@ int SpeculationController::trim_dflash_width_rule(int kd, std::span<const float>
   return kd;
 }
 
+// The probe in decide() never runs in DFlash mode, and the drafter's acceptance only moves when it
+// runs, so once its value falls under lookup or plain decode it would never be chosen again.
+bool SpeculationController::reprobe_due(bool dflash_mode, int kmtp, SpecSource chosen) {
+  if (dflash_reprobe_ <= 0 || !dflash_mode || kmtp <= 0 || chosen == SpecSource::Mtp) return false;
+  if (++since_reprobe_ < dflash_reprobe_) return false;
+  since_reprobe_ = 0;
+  ++probes_;
+  return true;
+}
+
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
                                            float lookup_token_prob, int lookup_window,
                                            std::span<const float> mtp_conf,
@@ -178,6 +190,8 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     best.k = trim_dflash_width(best.k);
     best.value = value(SpecSource::Mtp, best.k);
   }
+  if (reprobe_due(dflash_mode, kmtp, best.source))
+    best = {SpecSource::Mtp, kmtp, value(SpecSource::Mtp, kmtp), true};
   // Probe: one draft more or fewer than the best choice, from its source (from plain decode: the
   // first draft of a source that has one), so that γ keeps being observed. The rounds between
   // probes grow with the throughput the model expects a probe to lose, which keeps that loss
@@ -248,6 +262,8 @@ SpecDecision SpeculationController::decide_batched(int kcap, int mtp_drafts_avai
     if (best.k == 0) best = {SpecSource::None, 0, 1.0 / step_latency(1)};
     else best.value = value(SpecSource::Mtp, best.k);
   }
+  if (mode_ == SpeculationMode::Auto && reprobe_due(dflash_mode, kmtp, best.source))
+    best = {SpecSource::Mtp, kmtp, value(SpecSource::Mtp, kmtp), true};
   ++stats_[size_t(best.source)].decisions;
   return best;
 }

@@ -125,6 +125,9 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
         options.speculative.backend = parse_spec_backend(value("--spec"));
+    } else if (arg == "--spec-reprobe") {
+        options.speculative.dflash_reprobe_interval =
+            parse_u32(value("--spec-reprobe"), "spec-reprobe");
     } else if (arg == "--spec-relaxed") {
         const std::string raw(value("--spec-relaxed"));
         const std::size_t slash = raw.find('/');
@@ -276,6 +279,7 @@ std::string engine_flags_usage() {
            "  --ctx N|auto              max context tokens, or 'auto' from free VRAM (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
+           "  --spec-reprobe N          auto + DFlash2: every Nth step that skips the drafter runs it (default 32, 0 = off)\n"
            "  --spec-relaxed TAU[/H]    opt-in FLy entropy-gated relaxed verify (0=lossless default; e.g. 0.5/1.2)\n"
            "  --kv k8v8|k8v4|k4v4|bf16  KV cache storage (default k8v8)\n"
            "  --idx-keys bf16|fp8|fp4   QSA indexer block keys (64/32/18 B per token per layer; default bf16)\n"
