@@ -486,6 +486,44 @@ void test_anthropic_messages_adapter() {
     std::cout << "  anthropic_messages ok\n";
 }
 
+// <parameter=x>null</parameter> is JSON null even when the schema admits strings; schemas that do
+// not admit strings keep their normalization.
+void test_tool_call_null_argument() {
+    const std::vector<std::string> tools{
+        R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{)"
+        R"("s":{"type":"string"},"sn":{"type":["string","null"]},)"
+        R"("sa":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
+        R"("i":{"type":"integer"},"in":{"type":["integer","null"]}}}}})"};
+    const auto contract = text::build_tool_call_output_contract(tools, true);
+    std::uint32_t mismatches = 0;
+    const auto args = [&](const std::string& name, const std::string& value) {
+        const std::string text = "<tool_call>\n<function=f>\n<parameter=" + name + ">" + value +
+                                 "</parameter>\n</function>\n</tool_call>";
+        const auto out = text::parse_qwen_tool_call_output(text, 64, *contract);
+        require(out.tool_calls.size() == 1, "one tool call parsed");
+        mismatches = out.diagnostics.schema_mismatch_arguments;
+        return out.tool_calls[0].arguments_json;
+    };
+
+    require(args("s", "null") == R"({"s":null})", "string schema + null -> JSON null");
+    require(mismatches == 1, "null for a string-only schema counts as a schema mismatch");
+    require(args("sn", "null") == R"({"sn":null})", "[string,null] + null -> JSON null");
+    require(mismatches == 0, "[string,null] admits null");
+    require(args("sa", "null") == R"({"sa":null})", "anyOf string|null + null -> JSON null");
+    require(args("sn", "\nnull\n") == R"({"sn":null})", "framing newlines around null");
+    require(args("sn", "\nNULL\n") == R"({"sn":null})", "null is matched case-insensitively");
+    require(args("s", "nullable") == R"({"s":"nullable"})", "string + nullable stays a string");
+    require(args("s", "\"null\"") == R"({"s":"\"null\""})", "quoted null stays the quoted text");
+    require(args("s", "\nhello\n") == R"({"s":"hello"})", "plain string unchanged");
+
+    // Schemas without string: unchanged.
+    require(args("i", "null") == R"({"i":null})" && mismatches == 1, "integer + null unchanged");
+    require(args("in", "null") == R"({"in":null})" && mismatches == 0, "[integer,null] unchanged");
+    require(args("i", "NULL") == R"({"i":"NULL"})" && mismatches == 1, "integer + NULL unchanged");
+    require(args("i", "\n7\n") == R"({"i":7})" && mismatches == 0, "integer + 7 unchanged");
+    std::cout << "  tool_call null argument ok\n";
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -736,6 +774,7 @@ int main() {
     test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
     test_mrope_delta_tracking();
+    test_tool_call_null_argument();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;
