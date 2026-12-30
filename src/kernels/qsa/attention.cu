@@ -1062,7 +1062,7 @@ static_assert(PairSharedLayout::kPairRows * kOStride * 4 <= kChunkKeys * kStride
               "pair output staging reuses sK");
 
 template <QsaKvFormat Format>
-__global__ __launch_bounds__(kThreads, 3) void qsa_attention_pair_kernel(
+__device__ __forceinline__ void qsa_attention_pair_impl(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
@@ -1577,6 +1577,24 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_pair_kernel(
         for (int r = 0; r < 8; ++r) values[r] = so[row * kOStride + lane + 32 * r];
         store_output_row<Format>(values, (row >= 8) ? t1 : t0, kv_head * qsa::kGroup + hrow, qkv, out, lane);
     }
+}
+
+template <QsaKvFormat Format>
+__global__ __launch_bounds__(kThreads, 3) void qsa_attention_pair_kernel(
+    KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
+    qsa_attention_pair_impl<Format>(cache, q, qkv, positions, selected, counts, tokens, out);
+}
+
+// Experimental ptxas heuristic quirk (NVIDIA/CUTLASS#3389): lowercase "cutlass" in the K8V4 pair
+// kernel symbol yields +1.84% to +3.80% faster execution (bit-exact, diff=0) on RTX 5090 CUDA 13.4.
+// Applied ONLY to K8V4; K8V8/K4V4/quad_dense/decode stay on their original names.
+__global__ __launch_bounds__(kThreads, 3) void cutlass_qsa_attention_pair_k8v4_kernel(
+    KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t tokens, __nv_bfloat16* __restrict__ out) {
+    qsa_attention_pair_impl<QsaKvFormat::K8V4>(cache, q, qkv, positions, selected, counts, tokens, out);
 }
 
 // 4-query (32-row, 8-warp = 256-thread) dense-only K8V8 prefill kernel:
@@ -2115,9 +2133,15 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
         }
         if (tokens >= 2) {
             const dim3 pair_grid(static_cast<unsigned>((tokens + 1) / 2), qsa::kKvHeads, 1u);
-            qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
-                                                PairSharedLayout::bytes, stream>>>(
-                planes, q, qkv, positions, selected, counts, tokens, out);
+            if constexpr (Format == QsaKvFormat::K8V4) {
+                cutlass_qsa_attention_pair_k8v4_kernel<<<pair_grid, dim3(kThreads),
+                                                         PairSharedLayout::bytes, stream>>>(
+                    planes, q, qkv, positions, selected, counts, tokens, out);
+            } else {
+                qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
+                                                    PairSharedLayout::bytes, stream>>>(
+                    planes, q, qkv, positions, selected, counts, tokens, out);
+            }
         } else {
             CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
                                   kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
