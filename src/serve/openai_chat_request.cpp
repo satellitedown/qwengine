@@ -552,7 +552,7 @@ void parse_messages(const Json& body, GenerationRequest& output) {
     }
 }
 
-void parse_tools(const Json& body, GenerationRequest& output) {
+void parse_tools(const Json& body, const RequestLimits& limits, GenerationRequest& output) {
     if (!body.contains("tools") || body.at("tools").is_null()) { return; }
     const Json& tools = body.at("tools");
     if (!tools.is_array()) { bad_request("tools must be an array", "tools"); }
@@ -593,10 +593,14 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 bad_request("function strict must be a boolean", "tools");
             }
             if (function.at("strict").get<bool>()) {
-                bad_request(
-                    "strict=true requires generated function arguments to satisfy the declared "
-                    "JSON Schema, which qwengine cannot guarantee",
-                    "tools", "strict_tools_not_supported");
+                if (!limits.allow_strict_tools) {
+                    bad_request(
+                        "strict=true requires generated function arguments to satisfy the "
+                        "declared JSON Schema, which qwengine cannot guarantee; start the server "
+                        "with --allow-strict-tools to accept it as a hint",
+                        "tools", "strict_tools_not_supported");
+                }
+                output.strict_tools_unenforced = true;
             }
         }
         // Json is ordered_json, so the dump keeps the caller's key order.
@@ -869,7 +873,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     }
     output.model = body.at("model").get<std::string>();
 
-    parse_tools(body, output.generation);
+    parse_tools(body, limits, output.generation);
     parse_tool_choice(body, output.generation);
     parse_parallel_tool_calls(body, output.generation);
     parse_messages(body, output.generation);

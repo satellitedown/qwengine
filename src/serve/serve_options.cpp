@@ -29,6 +29,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-preserve-thinking    default preserve_thinking=false\n"
            "  --log-stats-interval-ms N periodic engine stats log (default 5000, 0 = off)\n"
            "  --cors                    permissive CORS headers\n"
+           "  --allow-strict-tools      accept tools with \"strict\": true as a hint (not enforced)\n"
            "  --greedy                  force temperature 0 (exact argmax)\n"
            "  --log-level trace|debug|info|warning|error|critical|off\n"
            "\nEngine:\n" +
@@ -108,6 +109,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(value("--log-stats-interval-ms"), "log-stats-interval-ms"));
         } else if (arg == "--cors") {
             options.enable_cors = true;
+        } else if (arg == "--allow-strict-tools") {
+            options.allow_strict_tools = true;
         } else if (arg == "--greedy") {
             options.greedy = true;
         } else if (arg == "--log-level") {

@@ -42,6 +42,7 @@ private:
 struct RequestLimits {
     int default_max_tokens = 8192;
     bool image_input       = true; // false under --no-vision
+    bool allow_strict_tools = false; // --allow-strict-tools
 };
 
 struct ContentPart {
@@ -101,6 +102,8 @@ struct GenerationRequest {
     std::vector<ChatTurn> messages;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
+    // A tool came with "strict": true and was accepted as a hint; nothing enforces its schema.
+    bool strict_tools_unenforced = false;
     ToolChoice tool_choice;
     std::vector<std::string> stop_strings;
     bool stop_strings_apply_to_reasoning = false;

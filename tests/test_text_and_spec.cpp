@@ -695,6 +695,58 @@ void test_tool_render_as_sent() {
     std::cout << "  tool render as sent ok\n";
 }
 
+// "strict": true is refused unless --allow-strict-tools takes it as a hint.
+void test_allow_strict_tools() {
+    const auto body_with = [](const std::string& strict) {
+        return serve::RequestJson::parse(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[)"
+            R"({"type":"function","function":{"name":"plain"}},)"
+            R"({"type":"function","function":{"name":"send","strict":)" + strict + "}}]}");
+    };
+    const auto refusal = [&](const std::string& strict, const serve::RequestLimits& limits) {
+        try {
+            (void)serve::parse_chat_completion_request(body_with(strict), limits);
+        } catch (const serve::ApiException& error) {
+            require(error.error().status == 400, "strict refusal is a 400");
+            return error.error();
+        }
+        return serve::ApiError{};
+    };
+    const auto parse_flags = [](std::vector<std::string> args) {
+        args.insert(args.begin(), {"qwengine-serve", "--model-dir", "/m"});
+        std::vector<char*> argv;
+        for (std::string& arg : args) { argv.push_back(arg.data()); }
+        return serve::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+    };
+    require(!parse_flags({}).allow_strict_tools, "strict tools refused by default");
+    require(parse_flags({"--allow-strict-tools"}).allow_strict_tools, "flag parsed");
+
+    const serve::RequestLimits off;
+    serve::RequestLimits on;
+    on.allow_strict_tools = true;
+    const auto refused    = refusal("true", off);
+    require(refused.code == "strict_tools_not_supported" &&
+                refused.message.find("--allow-strict-tools") != std::string::npos,
+            "refusal keeps its code and names the flag");
+
+    const auto hinted = serve::parse_chat_completion_request(body_with("true"), on).generation;
+    require(hinted.strict_tools_unenforced && hinted.tools.size() == 2, "strict accepted as a hint");
+    const auto semantics = serve::resolve_prompt_semantics(hinted, serve::ServeOptions{});
+    require(serve::to_prompt_input(hinted, semantics).options.tool_jsons.at(1) ==
+                R"({"type":"function","function":{"name":"send","strict":true}})",
+            "strict tool renders as sent");
+
+    for (const char* strict : {"false", "null"}) {
+        for (const auto& limits : {off, on}) {
+            require(!serve::parse_chat_completion_request(body_with(strict), limits)
+                         .generation.strict_tools_unenforced,
+                    "no hint recorded without strict: true");
+        }
+    }
+    require(!refusal(R"("yes")", on).message.empty(), "non-boolean strict refused with the flag too");
+    std::cout << "  allow strict tools ok\n";
+}
+
 void test_qwen4_frontend_if_present() {
     const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
     if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
@@ -1037,6 +1089,7 @@ int main() {
     test_anthropic_long_tool_names();
     test_anthropic_messages_adapter();
     test_tool_render_as_sent();
+    test_allow_strict_tools();
     test_kv_disk_cache_opt_out();
     test_anthropic_tool_result_images();
     test_tool_call_parser_recovery();

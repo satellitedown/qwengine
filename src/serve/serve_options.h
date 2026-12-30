@@ -35,6 +35,7 @@ struct ServeOptions {
     std::optional<std::uint32_t> default_thinking_budget;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // permissive CORS headers for browser UIs
+    bool allow_strict_tools = false; // accept tools with "strict": true as a hint, not enforced
     // Process-level overrides layered between model/mode defaults and request fields.
     SamplingOverrides sampling_overrides;
     bool greedy        = false; // --greedy: force temperature 0 (exact argmax)

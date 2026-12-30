@@ -182,6 +182,7 @@ build\apps\qwengine-serve.exe --model-dir C:\models\Qwen4-35B-A3B-NVFP4-Ablitera
 ```bash
 # Server: OpenAI (/v1/chat/completions + image_url) & Anthropic (/v1/messages)
 # Optional flags: --ctx auto | --no-vision | --kv-cache-dir ~/.cache/qwengine-kv | --spec-relaxed 0.5/1.2
+#                 --allow-strict-tools (accept tools with "strict": true as a hint; not enforced)
 # Point --dflash-dir at a DMTP checkpoint (e.g. saddestmartiian/Qwen4-35B-A3B-Abliterated-v3-dmtp) to auto-enable DMTP
 ./build/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
