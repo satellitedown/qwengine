@@ -21,7 +21,12 @@
 #if QWENGINE_HAVE_CUPTI
 #include <cupti.h>
 #endif
+#if !defined(_MSC_VER) && __has_include(<cxxabi.h>)
 #include <cxxabi.h>
+#define QWENGINE_HAS_CXXABI 1
+#else
+#define QWENGINE_HAS_CXXABI 0
+#endif
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
@@ -139,12 +144,14 @@ std::vector<Rec> take() {
 // Kernel function name without namespaces, template arguments or parameters.
 std::string base_name(const std::string& mangled) {
   std::string n = mangled;
+#if QWENGINE_HAS_CXXABI
   if (n.rfind("_Z", 0) == 0) {
     int status = 0;
     char* d    = abi::__cxa_demangle(n.c_str(), nullptr, nullptr, &status);
     if (status == 0 && d != nullptr) n = d;
     std::free(d);
   }
+#endif
   if (n.rfind("void ", 0) == 0) n = n.substr(5);
   for (std::size_t at; (at = n.find("(anonymous namespace)::")) != std::string::npos;) {
     n.erase(at, 23);
@@ -191,12 +198,14 @@ struct Summary {
 // Demangled name with template arguments, without the parameter list, at most 150 characters.
 std::string full_name(const std::string& mangled) {
   std::string n = mangled;
+#if QWENGINE_HAS_CXXABI
   if (n.rfind("_Z", 0) == 0) {
     int status = 0;
     char* d    = abi::__cxa_demangle(n.c_str(), nullptr, nullptr, &status);
     if (status == 0 && d != nullptr) n = d;
     std::free(d);
   }
+#endif
   if (n.rfind("void ", 0) == 0) n = n.substr(5);
   for (const char* drop : {"(anonymous namespace)::", "qwengine::kernels::", "detail::"}) {
     const std::size_t len = std::strlen(drop);

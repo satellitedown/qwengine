@@ -105,9 +105,10 @@ int moe_max_tiles_for(int T, int tr) {
 }
 
 int moe_tiles_capacity(int max_T) {
+    // Non-NVFP4-MMA paths use 32-row tiles up to T=512 (384 tiles vs 320 with 64-row tiles).
     return std::max({moe_max_tiles_for(std::min(max_T, 32), 8),
                      moe_max_tiles_for(std::min(max_T, 64), 16),
-                     moe_max_tiles_for(std::min(max_T, 256), 32),
+                     moe_max_tiles_for(std::min(max_T, 512), 32),
                      moe_max_tiles_for(max_T, 64)});
 }
 
