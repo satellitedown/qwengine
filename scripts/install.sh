@@ -62,6 +62,14 @@ elif [[ $# != 0 ]]; then
   fail 'Unexpected arguments; use --help for usage.'
 fi
 
+if [[ "$MODE" != detect ]]; then
+  mkdir -p -- "$ROOT/.tools"
+  if [[ "${QWENGINE_INSTALL_LOCKED:-}" != 1 ]] && command -v flock >/dev/null 2>&1; then
+    exec 9>"$ROOT/.tools/install.lock"
+    flock -n 9 || fail 'Another qwengine install or update is already running.'
+  fi
+fi
+
 TOOLS="$ROOT/.tools/venv"
 CUDA_HOME="$ROOT/.cuda-toolkit/nvidia/cu13"
 BUILD="$ROOT/build-install"
@@ -73,11 +81,22 @@ HIGH_VRAM_MIB=30720
 CONFIG="$HOME/.config/qwengine/env"
 
 TEMP_PATHS=()
+CUDA_SWAP_DIR=""
+CUDA_SWAP_PREVIOUS=""
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
   if (( ${#TEMP_PATHS[@]} > 0 )); then
     rm -rf -- "${TEMP_PATHS[@]}" || true
+  fi
+  # An interrupted toolkit swap must leave a working .cuda-toolkit: restore the previous tree
+  # when the staged one has not been moved into place, or drop the old tree when it has.
+  if [[ -n "$CUDA_SWAP_PREVIOUS" && -d "$CUDA_SWAP_PREVIOUS" ]]; then
+    if [[ ! -e "$CUDA_SWAP_DIR" ]]; then
+      mv -- "$CUDA_SWAP_PREVIOUS" "$CUDA_SWAP_DIR" || true
+    else
+      rm -rf -- "$CUDA_SWAP_PREVIOUS" || true
+    fi
   fi
   exit "$status"
 }
@@ -496,11 +515,27 @@ dir_cache = cache_all.get(real_dir, {})
 if not isinstance(dir_cache, dict):
     dir_cache = {}
 
-# Decide which files to inspect: changed pins when upgrading across manifest revisions, else all.
+def cache_matches(name, pin):
+    try:
+        st = os.stat(os.path.join(model_dir, name))
+    except OSError:
+        return False
+    entry = dir_cache.get(name)
+    return (
+        isinstance(entry, dict)
+        and entry.get("size") == st.st_size
+        and entry.get("mtime_ns") == st.st_mtime_ns
+        and entry.get("sha256") == pin["sha256"]
+    )
+
+# Upgrading from a previous manifest trusts an unchanged pin only when the local hash cache
+# confirms the exact file; anything else is hashed (the downloaded cache makes this instant).
 if prev_files is not None:
-    targets = [name for name, pin in files.items() if prev_files.get(name) != pin]
-    if not targets:
-        targets = list(files)
+    targets = [
+        name
+        for name, pin in files.items()
+        if prev_files.get(name) != pin or not cache_matches(name, pin)
+    ]
 else:
     targets = list(files)
 
@@ -825,8 +860,7 @@ else
     printf '\nInstalling the CUDA %s toolkit and cuBLAS into .cuda-toolkit/ (about 2 GB on first install)...\n' "$CUDA_VERSION"
     cuda_dir="$ROOT/.cuda-toolkit"
     [[ ! -L "$cuda_dir" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
-    cuda_stage="$cuda_dir.new"
-    rm -rf -- "$cuda_stage"
+    cuda_stage="$(mktemp -d "$ROOT/.cuda-toolkit.new.XXXXXX")"
     TEMP_PATHS+=("$cuda_stage")
     "$UV" pip install --python "$PYTHON" --target "$cuda_stage" --no-deps "${CUDA_PACKAGES[@]}"
 
@@ -853,11 +887,15 @@ else
     if [[ -e "$cuda_dir" ]]; then
       cuda_previous="$cuda_dir.previous"
       rm -rf -- "$cuda_previous"
+      CUDA_SWAP_DIR="$cuda_dir"
+      CUDA_SWAP_PREVIOUS="$cuda_previous"
       mv -- "$cuda_dir" "$cuda_previous"
       if ! mv -- "$cuda_stage" "$cuda_dir"; then
         mv -- "$cuda_previous" "$cuda_dir" || true
+        CUDA_SWAP_PREVIOUS=""
         fail 'Could not install the new CUDA toolkit; the previous one was restored.'
       fi
+      CUDA_SWAP_PREVIOUS=""
       rm -rf -- "$cuda_previous"
     else
       mv -- "$cuda_stage" "$cuda_dir" || fail 'Could not install the CUDA toolkit.'

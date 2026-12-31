@@ -248,35 +248,80 @@ bool read_webp_dimensions(const std::vector<std::uint8_t>& bytes, int32_t& width
                           int32_t& height) noexcept {
     if (bytes.size() < 25) return false;
     const std::uint8_t* data = bytes.data();
-    if (std::memcmp(data + 12, "VP8X", 4) == 0) {
-        if (bytes.size() < 30) return false;
-        width = (static_cast<int32_t>(data[24]) | (static_cast<int32_t>(data[25]) << 8) |
-                 (static_cast<int32_t>(data[26]) << 16)) +
-                1;
-        height = (static_cast<int32_t>(data[27]) | (static_cast<int32_t>(data[28]) << 8) |
-                  (static_cast<int32_t>(data[29]) << 16)) +
-                 1;
-        return width > 0 && height > 0;
-    }
-    if (std::memcmp(data + 12, "VP8 ", 4) == 0) {
-        if (bytes.size() < 30 || data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a) {
-            return false;
+    const auto le24          = [](const std::uint8_t* p) {
+        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+               (static_cast<std::uint32_t>(p[2]) << 16);
+    };
+    const auto le32 = [](const std::uint8_t* p) {
+        return static_cast<std::uint64_t>(p[0]) | (static_cast<std::uint64_t>(p[1]) << 8) |
+               (static_cast<std::uint64_t>(p[2]) << 16) |
+               (static_cast<std::uint64_t>(p[3]) << 24);
+    };
+    const std::uint64_t riff_end = 8 + le32(data + 4);
+    if (riff_end < 20) return false;
+
+    // Validates one VP8/VP8L chunk header and returns its dimensions.
+    const auto frame_dims = [&](std::size_t chunk, std::int32_t& out_w,
+                                std::int32_t& out_h) -> bool {
+        if (bytes.size() < chunk + 8) return false;
+        const std::uint64_t chunk_size = le32(data + chunk + 4);
+        if (chunk + 8 + chunk_size > riff_end) return false;
+        const std::uint8_t* payload = data + chunk + 8;
+        if (std::memcmp(data + chunk, "VP8 ", 4) == 0) {
+            if (chunk_size < 10 || bytes.size() < chunk + 8 + 10) return false;
+            if (payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a) return false;
+            out_w = (static_cast<int32_t>(payload[6]) |
+                     (static_cast<int32_t>(payload[7]) << 8)) &
+                    0x3FFF;
+            out_h = (static_cast<int32_t>(payload[8]) |
+                     (static_cast<int32_t>(payload[9]) << 8)) &
+                    0x3FFF;
+            return out_w > 0 && out_h > 0;
         }
-        width  = (static_cast<int32_t>(data[26]) | (static_cast<int32_t>(data[27]) << 8)) & 0x3FFF;
-        height = (static_cast<int32_t>(data[28]) | (static_cast<int32_t>(data[29]) << 8)) & 0x3FFF;
-        return width > 0 && height > 0;
+        if (std::memcmp(data + chunk, "VP8L", 4) == 0) {
+            if (chunk_size < 5 || bytes.size() < chunk + 8 + 5 || payload[0] != 0x2f) {
+                return false;
+            }
+            const std::uint32_t bits = static_cast<std::uint32_t>(payload[1]) |
+                                       (static_cast<std::uint32_t>(payload[2]) << 8) |
+                                       (static_cast<std::uint32_t>(payload[3]) << 16) |
+                                       (static_cast<std::uint32_t>(payload[4]) << 24);
+            out_w = static_cast<int32_t>(bits & 0x3FFFU) + 1;
+            out_h = static_cast<int32_t>((bits >> 14) & 0x3FFFU) + 1;
+            return true;
+        }
+        return false;
+    };
+
+    if (std::memcmp(data + 12, "VP8 ", 4) == 0 || std::memcmp(data + 12, "VP8L", 4) == 0) {
+        return frame_dims(12, width, height);
     }
-    if (std::memcmp(data + 12, "VP8L", 4) == 0) {
-        if (data[20] != 0x2f) return false;
-        const std::uint32_t bits = static_cast<std::uint32_t>(data[21]) |
-                                   (static_cast<std::uint32_t>(data[22]) << 8) |
-                                   (static_cast<std::uint32_t>(data[23]) << 16) |
-                                   (static_cast<std::uint32_t>(data[24]) << 24);
-        width  = static_cast<int32_t>(bits & 0x3FFFU) + 1;
-        height = static_cast<int32_t>((bits >> 14) & 0x3FFFU) + 1;
-        return true;
+    if (std::memcmp(data + 12, "VP8X", 4) != 0) return false;
+    if (bytes.size() < 30 || le32(data + 16) != 10) return false;
+    // libwebp's WebPDecodeRGB refuses animated files; keep count_tokens consistent with it.
+    if ((data[20] & 0x02) != 0) return false;
+    width  = static_cast<int32_t>(le24(data + 24)) + 1;
+    height = static_cast<int32_t>(le24(data + 27)) + 1;
+    if (width <= 0 || height <= 0) return false;
+
+    // Walk the RIFF chunks to require an actual still-image frame, as a decoder would.
+    bool has_frame = false;
+    std::size_t chunk = 12;
+    while (chunk + 8 <= bytes.size() && chunk + 8 <= riff_end) {
+        const std::uint64_t chunk_size = le32(data + chunk + 4);
+        if (chunk + 8 + chunk_size > riff_end) return false;
+        if (std::memcmp(data + chunk, "ANMF", 4) == 0) return false;
+        if (std::memcmp(data + chunk, "VP8 ", 4) == 0 || std::memcmp(data + chunk, "VP8L", 4) == 0) {
+            std::int32_t frame_w = 0, frame_h = 0;
+            if (!frame_dims(chunk, frame_w, frame_h)) return false;
+            has_frame = true;
+            break;
+        }
+        const std::uint64_t next = chunk + 8 + chunk_size + (chunk_size & 1);
+        if (next <= chunk) return false;
+        chunk = static_cast<std::size_t>(next);
     }
-    return false;
+    return has_frame;
 }
 
 bool read_stbi_dimensions(const std::vector<std::uint8_t>& bytes, int32_t& width,

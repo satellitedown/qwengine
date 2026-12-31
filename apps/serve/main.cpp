@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -31,6 +32,58 @@ void handle_signal(int) {
     qwengine::serve::HttpServer* server = g_server.load();
     if (server != nullptr) { server->stop(); }
 }
+#else
+// Handles SIGINT/SIGTERM synchronously for the whole process lifetime. Before the server is
+// ready there is nothing to stop, so a stop signal exits immediately as Ctrl-C did before the
+// sigwait thread existed instead of staying pending through model loading and warmup.
+class SignalWaiter {
+public:
+    explicit SignalWaiter(const sigset_t& signals) : signals_(signals), thread_([this] {
+        for (;;) {
+            int signal_number = 0;
+            if (sigwait(&signals_, &signal_number) != 0) continue;
+            if (stopping_.load()) break;
+            if (auto* active = g_server.load()) {
+                active->stop();
+            } else {
+                std::_Exit(128 + signal_number);
+            }
+        }
+    }) {}
+
+    // Idempotent; must complete while the HttpServer is still alive.
+    void shutdown() {
+        if (!thread_.joinable()) return;
+        stopping_.store(true);
+        pthread_kill(thread_.native_handle(), SIGTERM);
+        thread_.join();
+    }
+
+    ~SignalWaiter() { shutdown(); }
+
+    SignalWaiter(const SignalWaiter&)            = delete;
+    SignalWaiter& operator=(const SignalWaiter&) = delete;
+
+private:
+    sigset_t signals_;
+    std::atomic<bool> stopping_{false};
+    std::thread thread_;
+};
+
+// Clears g_server and joins the signal waiter before the scope's HttpServer is destroyed.
+class SignalHandoff {
+public:
+    explicit SignalHandoff(SignalWaiter& waiter) : waiter_(waiter) {}
+    ~SignalHandoff() {
+        g_server.store(nullptr);
+        waiter_.shutdown();
+    }
+    SignalHandoff(const SignalHandoff&)            = delete;
+    SignalHandoff& operator=(const SignalHandoff&) = delete;
+
+private:
+    SignalWaiter& waiter_;
+};
 #endif
 
 } // namespace
@@ -44,6 +97,7 @@ int main(int argc, char** argv) {
     sigaddset(&stop_signals, SIGINT);
     sigaddset(&stop_signals, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+    SignalWaiter signal_waiter(stop_signals);
 #endif
     qwengine::serve::ServeOptions options;
     try {
@@ -61,6 +115,9 @@ int main(int argc, char** argv) {
 
     try {
         qwengine::serve::HttpServer server(options, logger);
+#if !defined(_WIN32)
+        SignalHandoff signal_handoff(signal_waiter);
+#endif
         if (!server.bind()) {
             logger->error("cannot bind {}:{}", options.host, options.port);
             return 1;
@@ -86,38 +143,12 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);
-#else
-        std::atomic<bool> shutting_down{false};
-        std::thread signal_thread([&] {
-            for (;;) {
-                int signal_number = 0;
-                if (sigwait(&stop_signals, &signal_number) != 0) continue;
-                if (shutting_down.load()) break;
-                if (auto* active = g_server.load()) active->stop();
-            }
-        });
-        const auto stop_signal_thread = [&] {
-            shutting_down.store(true);
-            pthread_kill(signal_thread.native_handle(), SIGTERM);
-            signal_thread.join();
-        };
 #endif
         if (!options.api_key.empty()) logger->info("bearer API key required");
 
-        bool ok = false;
+        bool ok = server.listen();
 #if defined(_WIN32)
-        ok = server.listen();
         g_server.store(nullptr);
-#else
-        try {
-            ok = server.listen();
-        } catch (...) {
-            g_server.store(nullptr);
-            stop_signal_thread();
-            throw;
-        }
-        g_server.store(nullptr);
-        stop_signal_thread();
 #endif
         if (!ok) {
             logger->error("listen failed on {}:{}", options.host, options.port);

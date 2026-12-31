@@ -1110,6 +1110,44 @@ void test_anthropic_tool_result_images() {
     std::cout << "  anthropic tool_result images ok\n";
 }
 
+void test_count_tokens_webp_validation() {
+    auto fe = text::Frontend::load(fixture_path("tokenizer"), text::FrontendOptions{{}, 8192});
+    const auto prompt_for = [](std::string url) {
+        PromptInput input;
+        ChatMessage message;
+        message.role = ChatRole::User;
+        message.parts.push_back(
+            MessagePart{.kind = MessagePart::Kind::ImageUrl, .image_url = std::move(url)});
+        input.messages.push_back(std::move(message));
+        return input;
+    };
+    // 8x6 still WebP, the same canvas as an animated WebP and a VP8X header with no frame chunk.
+    const std::string still =
+        "data:image/webp;base64,"
+        "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoIAAYAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9"
+        "Lg/9KQAAA=";
+    const std::string animated =
+        "data:image/webp;base64,"
+        "UklGRsoAAABXRUJQVlA4WAoAAAACAAAABwAABQAAQU5JTQYAAAAAAAAAAABBTk1GSgAAAAAAAAAAAAcA"
+        "AAUAAGQAAAJWUDggMgAAADABAJ0BKggABgABQCYloAADcAD+8ut///mwP/bz/wR6Af//0uD//pcH//S4P/"
+        "SkAAAAQU5NRkwAAAAAAAAAAAAHAAAFAABkAAAAVlA4IDQAAAA0AQCdASoIAAYAAAAmJaAAA3AA/uki"
+        "H//3nz//ufP/+58/6M///yn7//I4//8jj/5QIAAA";
+    const std::string header_only =
+        "data:image/webp;base64,UklGRhYAAABXRUJQVlA4WAoAAAAAAAAABwAABQAA";
+
+    require(fe.count_tokens(prompt_for(still)) > 0, "still WebP counted");
+    for (const std::string& rejected : {animated, header_only}) {
+        bool threw = false;
+        try {
+            (void)fe.count_tokens(prompt_for(rejected));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require(threw, "invalid or animated WebP rejected by count_tokens");
+    }
+    std::cout << "  count_tokens WebP validation ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1131,6 +1169,7 @@ int main() {
     test_mrope_delta_tracking();
     test_cors_preflight_headers();
     test_qwen4_frontend();
+    test_count_tokens_webp_validation();
     std::cout << "PASS\n";
     return 0;
 }

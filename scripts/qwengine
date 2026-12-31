@@ -205,15 +205,15 @@ cmd_serve() {
   fi
   if [[ -n "$QWENGINE_LOOP_DIR" ]]; then
     args+=(--loop "$QWENGINE_LOOP_DIR")
-    if [[ -n "$QWENGINE_LOOP_DEPTH" ]]; then
+    if [[ -n "${QWENGINE_LOOP_DEPTH-}" ]]; then
       args+=(--loop-depth "$QWENGINE_LOOP_DEPTH")
     fi
-    if [[ -n "$QWENGINE_LOOP_CD_OMEGA" ]]; then
+    if [[ -n "${QWENGINE_LOOP_CD_OMEGA-}" ]]; then
       args+=(--loop-cd-omega "$QWENGINE_LOOP_CD_OMEGA")
     fi
   fi
   local extra=()
-  if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
+  if [[ -n "${QWENGINE_EXTRA_ARGS-}" ]]; then
     read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
   fi
   cd "$ROOT"

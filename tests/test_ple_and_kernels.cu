@@ -41,9 +41,9 @@ void require(bool cond, const char* msg) {
 
 void test_ngram_hashing() {
     io::PleParams p{};
-    p.multipliers[0] = 1000003LL;
+    p.multipliers[0] = -1000003LL;
     p.multipliers[1] = 2000003LL;
-    p.multipliers[2] = 3000017LL;
+    p.multipliers[2] = -3000017LL;
     p.eos            = 248046;
     int64_t off      = 0;
     for (int h = 0; h < io::kNgramHeads; ++h) {
@@ -58,17 +58,29 @@ void test_ngram_hashing() {
     auto hist = io::NgramHistory::start(p.eos);
     io::ngram_row_ids(p, toks, 4, hist, ids);
 
-    // Token 3 follows eos: h1 = eos, so h2 must reset to eos (not 20).
-    const int64_t m2 = (int64_t(30) * p.multipliers[0]) ^ (int64_t(p.eos) * p.multipliers[1]);
-    const int64_t m3 = m2 ^ (int64_t(p.eos) * p.multipliers[2]);
+    // Token 3 follows eos: h1 = eos, so h2 must reset to eos (not 20). Products wrap in 64-bit
+    // two's complement and the remainder is the non-negative Python `%`.
+    const auto mix = [](int64_t value, int64_t multiplier) {
+        return static_cast<uint64_t>(value) * static_cast<uint64_t>(multiplier);
+    };
+    const auto want_row = [&](uint64_t mixed, int h) {
+        int64_t rem = static_cast<int64_t>(mixed) % p.head_sizes[h];
+        if (rem < 0) rem += p.head_sizes[h];
+        return static_cast<uint64_t>(rem + p.head_offsets[h]);
+    };
+    const uint64_t m2 = mix(30, p.multipliers[0]) ^ mix(p.eos, p.multipliers[1]);
+    const uint64_t m3 = m2 ^ mix(p.eos, p.multipliers[2]);
+    require(static_cast<int64_t>(m2) < 0 && static_cast<int64_t>(m3) >= 0,
+            "hash test covers negative and non-negative mixed values");
     for (int h = 0; h < 8; ++h) {
-        const uint64_t want = uint64_t(m2 % p.head_sizes[h] + p.head_offsets[h]);
+        const uint64_t want = want_row(m2, h);
         require(ids[3 * io::kNgramHeads + h] == want, "bigram hash mismatch after EOS");
     }
     for (int h = 8; h < 16; ++h) {
-        const uint64_t want = uint64_t(m3 % p.head_sizes[h] + p.head_offsets[h]);
+        const uint64_t want = want_row(m3, h);
         require(ids[3 * io::kNgramHeads + h] == want, "trigram hash mismatch after EOS reset");
     }
+    for (const uint64_t id : ids) require(id < p.total_rows, "ngram row index in range");
 
     // Streaming one token at a time must match batched computation.
     uint64_t stream_ids[4 * io::kNgramHeads] = {};
@@ -117,7 +129,7 @@ void test_ple_dequant() {
 
 void test_ple_gather_dequant_device() {
     io::PleParams p{};
-    p.multipliers[0] = 1000003LL;
+    p.multipliers[0] = -1000003LL;
     p.multipliers[1] = 2000003LL;
     p.multipliers[2] = 3000017LL;
     p.eos            = 248046;

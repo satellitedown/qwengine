@@ -120,8 +120,11 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
     }
     __nv_bfloat162 out[2];
-    const int blk_pos       = block * qsa::kBlock;
-    const int blk_mrope_idx = (blk_pos >= p0) ? (blk_pos - p0) : tokens;
+    const int blk_pos = block * qsa::kBlock;
+    // The cross-chunk position is staged at the last mrope_pos row (ld - 1). A shortened MTP
+    // prefill passes fewer tokens than the chunk that staged it, so `tokens` is not that slot.
+    const int blk_mrope_idx =
+        (blk_pos >= p0) ? (blk_pos - p0) : (mrope_ld > 0 ? mrope_ld - 1 : tokens);
     idx_norm_rope_row(x, k_norm, blk_pos, blk_mrope_idx, mrope_pos, mrope_ld, rope_delta, lane,
                       out);
     if (keys == IdxKeys::FP4) {

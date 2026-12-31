@@ -31,10 +31,8 @@ def acquire_lock(lock):
         import msvcrt
 
         fd = lock.fileno()
-        lock.seek(0)
-        if not lock.read(1):
-            lock.write("\0")
-            lock.flush()
+        # Lock byte 0 directly: reading or writing the locked byte through another handle before
+        # acquiring the lock fails on Windows. Locking beyond EOF is allowed.
         lock.seek(0)
         announced = False
         while True:

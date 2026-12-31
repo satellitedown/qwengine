@@ -178,6 +178,13 @@ install_command() {
   printf 'Use: qwengine start | stop | status | logs | serve | update (qwengine help for details)\n'
 }
 
+release_install_lock() {
+  if [[ -n "${QWENGINE_INSTALL_LOCKED:-}" ]]; then
+    exec 9>&-
+    unset QWENGINE_INSTALL_LOCKED
+  fi
+}
+
 update_installer() {
   local top before after
   if ! command -v git >/dev/null; then
@@ -190,15 +197,34 @@ update_installer() {
     echo "Clone https://github.com/satellitedown/qwengine and install from it." >&2
     return 1
   fi
-  before="$(git -C "$ROOT" rev-parse HEAD)" || return 1
+  mkdir -p -- "$ROOT/.tools"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$ROOT/.tools/install.lock"
+    if ! flock -n 9; then
+      echo "Another qwengine install or update is already running." >&2
+      return 1
+    fi
+    export QWENGINE_INSTALL_LOCKED=1
+  fi
+  before="$(git -C "$ROOT" rev-parse HEAD)" || {
+    release_install_lock
+    return 1
+  }
   printf '\nFetching the latest qwengine...\n'
-  git -C "$ROOT" fetch --quiet origin main || return 1
+  git -C "$ROOT" fetch --quiet origin main || {
+    release_install_lock
+    return 1
+  }
   if ! git -C "$ROOT" merge --quiet --ff-only FETCH_HEAD; then
     echo "Local commits or edits in this folder conflict with the update; nothing was changed." >&2
     echo "Review them with git status, save or undo them, then run the update again." >&2
+    release_install_lock
     return 1
   fi
-  after="$(git -C "$ROOT" rev-parse HEAD)" || return 1
+  after="$(git -C "$ROOT" rev-parse HEAD)" || {
+    release_install_lock
+    return 1
+  }
   if [[ "$after" == "$before" ]]; then
     echo "qwengine is already up to date."
   else
@@ -209,8 +235,12 @@ update_installer() {
 }
 
 finish_update() {
-  ensure_system_tools || return 1
-  run_step bash "$ROOT/scripts/install.sh" --update-from "${QWENGINE_UPDATE_FROM:-}" || return 1
+  ensure_system_tools || { release_install_lock; return 1; }
+  if ! run_step bash "$ROOT/scripts/install.sh" --update-from "${QWENGINE_UPDATE_FROM:-}"; then
+    release_install_lock
+    return 1
+  fi
+  release_install_lock
   printf '\nUpdate complete. Restart a running server so it uses the update: qwengine stop && qwengine start\n'
   if [[ "$show_menu" == 1 ]]; then
     echo "(or, for a server started with option 3, stop it with Ctrl-C and choose 3 again)."

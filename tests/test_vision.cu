@@ -473,6 +473,70 @@ void test_openai_image_url_parsing_and_cli() {
     std::cout << "  openai + anthropic image parsing + --no-vision CLI flag ok\n";
 }
 
+// A shortened MTP prefill passes fewer tokens than the chunk that staged the cross-chunk mRoPE
+// position at slot ld - 1; the indexer must still use that staged slot for blocks starting
+// before p0.
+void test_indexer_prepare_short_chunk_cross_mrope(cudaStream_t s) {
+    constexpr int kIdxHeads = 4;
+    constexpr int kIdxDim   = 128;
+    constexpr int kIdxLd    = (kIdxHeads + 1) * kIdxDim;
+    constexpr int kRing     = 16;
+    constexpr int kBlock    = 4;
+    const int full_tokens   = 4;
+    const int short_tokens  = 3;
+    const int p0            = 2;
+    const int ld            = full_tokens + 1;
+
+    std::vector<int32_t> positions(full_tokens);
+    for (int t = 0; t < full_tokens; ++t) positions[t] = p0 + t;
+    std::vector<int32_t> mrope(3 * ld, 0);
+    for (int t = 0; t < ld; ++t) {
+        mrope[0 * ld + t] = 100 + 17 * t;
+        mrope[1 * ld + t] = 50 + 23 * t;
+        mrope[2 * ld + t] = 70 + 29 * t;
+    }
+    auto h_idx  = rand_bf16(std::size_t(full_tokens) * kIdxLd, 91, 0.5f);
+    auto h_ring = rand_bf16(std::size_t(kRing) * kIdxDim, 92, 0.5f);
+    std::vector<float> h_norm(kIdxDim, 1.0f);
+
+    DeviceBuffer d_idx(h_idx.size() * 2), d_pos(full_tokens * 4), d_mrope(mrope.size() * 4);
+    DeviceBuffer d_norm(kIdxDim * 4);
+    DeviceBuffer d_ring_a(h_ring.size() * 2), d_ring_b(h_ring.size() * 2);
+    DeviceBuffer d_keys_a(kBlock * kIdxDim * 2), d_keys_b(kBlock * kIdxDim * 2);
+    DeviceBuffer d_q_idx(std::size_t(full_tokens) * kIdxHeads * kIdxDim * 2);
+    CUDA_CHECK(cudaMemcpy(d_idx.p, h_idx.data(), h_idx.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos.p, positions.data(), positions.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_mrope.p, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm.p, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ring_a.p, h_ring.data(), h_ring.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ring_b.p, h_ring.data(), h_ring.size() * 2, cudaMemcpyHostToDevice));
+
+    const auto* idx  = static_cast<const __nv_bfloat16*>(d_idx.p);
+    const auto* pos  = static_cast<const int32_t*>(d_pos.p);
+    const auto* mr   = static_cast<const int32_t*>(d_mrope.p);
+    const auto* norm = static_cast<const float*>(d_norm.p);
+    kernels::indexer_prepare(idx, pos, full_tokens, norm, norm,
+                             static_cast<__nv_bfloat16*>(d_ring_a.p),
+                             static_cast<__nv_bfloat16*>(d_keys_a.p),
+                             static_cast<__nv_bfloat16*>(d_q_idx.p), s, mr, ld, nullptr,
+                             kernels::IdxKeys::BF16);
+    kernels::indexer_prepare(idx, pos, short_tokens, norm, norm,
+                             static_cast<__nv_bfloat16*>(d_ring_b.p),
+                             static_cast<__nv_bfloat16*>(d_keys_b.p),
+                             static_cast<__nv_bfloat16*>(d_q_idx.p), s, mr, ld, nullptr,
+                             kernels::IdxKeys::BF16);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    std::vector<uint16_t> key_a(kIdxDim), key_b(kIdxDim);
+    CUDA_CHECK(cudaMemcpy(key_a.data(), d_keys_a.p, key_a.size() * 2,
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(key_b.data(), d_keys_b.p, key_b.size() * 2,
+                          cudaMemcpyDeviceToHost));
+    require(key_a == key_b,
+            "shortened chunk reuses the staged cross-chunk mRoPE position for earlier blocks");
+    std::cout << "  indexer_prepare shortened-chunk cross-block mRoPE ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +549,7 @@ int main() {
     test_vision_flash_attention(s);
     test_vision_embed_scatter(s);
     test_qsa_mrope_and_delta(s);
+    test_indexer_prepare_short_chunk_cross_mrope(s);
     test_openai_image_url_parsing_and_cli();
     CUDA_CHECK(cudaStreamDestroy(s));
     std::cout << "PASS\n";

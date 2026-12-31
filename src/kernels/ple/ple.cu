@@ -66,6 +66,28 @@ __device__ __forceinline__ void wait_ple_ready(const std::uint32_t* ready_flag,
     __syncthreads();
 }
 
+// Matches io::ngram_row_ids: products wrap in 64-bit two's complement and the remainder is the
+// non-negative Python `%`, so a negative mixed hash can never produce a negative or out-of-range
+// row index.
+__device__ __forceinline__ std::uint64_t ple_ngram_row(const PleDeviceTable& table, int head,
+                                                       std::int32_t x0, std::int32_t h1,
+                                                       std::int32_t h2) {
+    const std::uint64_t m0 = static_cast<std::uint64_t>(table.multipliers[0]);
+    const std::uint64_t m1 = static_cast<std::uint64_t>(table.multipliers[1]);
+    const std::uint64_t m2 = static_cast<std::uint64_t>(table.multipliers[2]);
+    const std::uint64_t mixed2 =
+        (static_cast<std::uint64_t>(static_cast<std::int64_t>(x0)) * m0) ^
+        (static_cast<std::uint64_t>(static_cast<std::int64_t>(h1)) * m1);
+    const std::uint64_t mixed =
+        head < 8 ? mixed2
+                 : (mixed2 ^ (static_cast<std::uint64_t>(static_cast<std::int64_t>(h2)) * m2));
+    const std::int64_t size = table.head_sizes[head];
+    std::int64_t remainder  = static_cast<std::int64_t>(mixed) % size;
+    if (remainder < 0) remainder += size;
+    return static_cast<std::uint64_t>(remainder) +
+           static_cast<std::uint64_t>(table.head_offsets[head]);
+}
+
 inline constexpr int kInt4RowBytes      = 72;
 inline constexpr int kTokenInt4RawBytes = dims::kPleHeads * kInt4RowBytes;  // 16 * 72 = 1152
 
@@ -162,13 +184,7 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel
     const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
     const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
 
-    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
-                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
-    const std::int64_t mixed  = (head < 8)
-                                    ? mixed2
-                                    : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
-    const std::uint64_t row =
-        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+    const std::uint64_t row = ple_ngram_row(table, head, x0, h1, h2);
 
     const std::uint8_t* src =
         table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;
@@ -541,13 +557,7 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_batche
     const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : seq_tokens[t - 2]);
     const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
 
-    const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
-                                (static_cast<std::int64_t>(h1) * table.multipliers[1]);
-    const std::int64_t mixed  = (head < 8)
-                                    ? mixed2
-                                    : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
-    const std::uint64_t row =
-        static_cast<std::uint64_t>(mixed % table.head_sizes[head] + table.head_offsets[head]);
+    const std::uint64_t row = ple_ngram_row(table, head, x0, h1, h2);
 
     const std::uint8_t* src =
         table.data + row * static_cast<std::uint64_t>(dims::kPleRowBytes) + sub * 8;

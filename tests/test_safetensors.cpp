@@ -296,6 +296,16 @@ void test_zero_length_tensor(const fs::path& dir) {
     require(file.read("empty").empty(), "zero-length tensor reads empty");
     require(throws_invalid_argument([&] { (void)empty.view(nullptr); }),
             "zero dimension cannot be viewed as a qwengine Tensor");
+
+    // A zero-length tensor may share a boundary with a non-empty tensor, even when it sorts after
+    // the non-empty one (sort is by offset, then name).
+    const std::string shared_header =
+        R"({"a_full":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"z_empty":{"dtype":"F32","shape":[0],"data_offsets":[0,0]}})";
+    const fs::path shared_path = dir / "empty_shared.safetensors";
+    write_file(shared_path, safetensors_bytes(shared_header, "0123"));
+    SafetensorsFile shared(shared_path);
+    require(shared.names() == (std::vector<std::string>{"a_full", "z_empty"}),
+            "zero-length tensor sharing a start offset accepted");
 }
 
 void test_malformed_headers(const fs::path& dir) {

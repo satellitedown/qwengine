@@ -275,14 +275,20 @@ struct WeightFileMeta {
     bool has_mtime        = false;
 };
 
-void hash_weight_files_meta(std::uint64_t& h, const std::filesystem::path& dir,
+bool hash_weight_files_meta(std::uint64_t& h, const std::filesystem::path& dir,
                             bool recursive) {
-    if (dir.empty()) return;
+    if (dir.empty()) return true;
+    bool scan_ok = true;
     std::vector<WeightFileMeta> files;
     const auto collect = [&](const std::filesystem::directory_entry& e) {
         if (e.path().extension() != ".safetensors") return;
         std::error_code ec;
-        if (!e.is_regular_file(ec)) return;
+        const bool regular = e.is_regular_file(ec);
+        if (ec) {
+            scan_ok = false;
+            return;
+        }
+        if (!regular) return;
         WeightFileMeta f;
         if (recursive) {
             f.name = std::filesystem::relative(e.path(), dir, ec).generic_string();
@@ -294,21 +300,55 @@ void hash_weight_files_meta(std::uint64_t& h, const std::filesystem::path& dir,
             f.name = e.path().filename().string();
         }
         f.size = e.file_size(ec);
-        if (ec) return;
-        const auto mtime = e.last_write_time(ec);
-        if (!ec) {
-            f.mtime_us = static_cast<std::int64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(mtime.time_since_epoch())
-                    .count());
-            f.has_mtime = true;
+        if (ec) {
+            scan_ok = false;
+            return;
         }
+        const auto mtime = e.last_write_time(ec);
+        if (ec) {
+            scan_ok = false;
+            return;
+        }
+        f.mtime_us = static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(mtime.time_since_epoch())
+                .count());
+        f.has_mtime = true;
         files.push_back(std::move(f));
     };
     std::error_code ec;
     if (recursive) {
-        for (const auto& e : std::filesystem::recursive_directory_iterator(dir, ec)) collect(e);
+        std::filesystem::recursive_directory_iterator it(dir, ec), end;
+        if (ec && ec != std::errc::no_such_file_or_directory &&
+            ec != std::errc::not_a_directory) {
+            return false;
+        }
+        while (!ec && it != end) {
+            collect(*it);
+            it.increment(ec);
+            if (ec) {
+                scan_ok = false;
+                break;
+            }
+        }
     } else {
-        for (const auto& e : std::filesystem::directory_iterator(dir, ec)) collect(e);
+        std::filesystem::directory_iterator it(dir, ec), end;
+        if (ec && ec != std::errc::no_such_file_or_directory &&
+            ec != std::errc::not_a_directory) {
+            return false;
+        }
+        while (!ec && it != end) {
+            collect(*it);
+            it.increment(ec);
+            if (ec) {
+                scan_ok = false;
+                break;
+            }
+        }
+    }
+    if (!scan_ok) {
+        spdlog::warn("weight metadata scan of {} was incomplete: {}", dir.string(),
+                     ec ? ec.message() : std::string("unreadable entry"));
+        return false;
     }
     std::sort(files.begin(), files.end(),
               [](const WeightFileMeta& a, const WeightFileMeta& b) { return a.name < b.name; });
@@ -319,11 +359,12 @@ void hash_weight_files_meta(std::uint64_t& h, const std::filesystem::path& dir,
         h = fnv1a_bytes(h, &has_mtime, sizeof(has_mtime));
         if (f.has_mtime) h = fnv1a_bytes(h, &f.mtime_us, sizeof(f.mtime_us));
     }
+    return true;
 }
 
-std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
-                                           const std::filesystem::path& dflash_dir,
-                                           const model::ModelRuntime& rt) {
+bool compute_kv_cache_fingerprint(const EngineOptions& options,
+                                  const std::filesystem::path& dflash_dir,
+                                  const model::ModelRuntime& rt, std::uint64_t& out) {
     std::uint64_t h = 14695981039346656037ULL;
     const std::int32_t dims_tag[4] = {dims::kLayers, dims::kHidden, dims::kQsaLayers,
                                       dims::kGdnLayers};
@@ -334,14 +375,14 @@ std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
     if (std::filesystem::exists(options.model_dir / "model.safetensors.index.json")) {
         hash_file_into(h, options.model_dir / "model.safetensors.index.json");
     }
-    hash_weight_files_meta(h, options.model_dir, /*recursive=*/false);
+    if (!hash_weight_files_meta(h, options.model_dir, /*recursive=*/false)) return false;
     if (!dflash_dir.empty()) {
         hash_file_into(h, dflash_dir / "config.json");
-        hash_weight_files_meta(h, dflash_dir, /*recursive=*/true);
+        if (!hash_weight_files_meta(h, dflash_dir, /*recursive=*/true)) return false;
     }
     if (!options.loop_dir.empty() && rt.loop_weights().loaded()) {
         hash_file_into(h, options.loop_dir / "config.json");
-        hash_weight_files_meta(h, options.loop_dir, /*recursive=*/true);
+        if (!hash_weight_files_meta(h, options.loop_dir, /*recursive=*/true)) return false;
         const std::int32_t passes = rt.state().num_loop_passes();
         h = fnv1a_bytes(h, &passes, sizeof(passes));
         const float omega = options.loop_cd_omega.value_or(-1.0f);
@@ -351,7 +392,8 @@ std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
                                            : 0u;
         h = fnv1a_bytes(h, &ref_first, sizeof(ref_first));
     }
-    return h;
+    out = h;
+    return true;
 }
 
 }  // namespace
@@ -1015,18 +1057,24 @@ void Engine::Impl::start_runtime() {
         engine::SessionStore::DiskCacheConfig dcfg;
         dcfg.dir         = disk_dir;
         dcfg.max_bytes   = options.kv_cache_max_bytes;
-        dcfg.fingerprint = compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{}, *rt_);
-        // Bit 7: FP8, bit 6: FP4 indexer block keys (different snapshot layouts).
-        dcfg.kv_format   = static_cast<std::uint8_t>(
-            static_cast<unsigned>(options.kv_cache) |
-            (options.idx_keys == IdxKeyStorage::FP8 ? 0x80u : 0u) |
-            (options.idx_keys == IdxKeyStorage::FP4 ? 0x40u : 0u));
-        dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
-        dcfg.mtp         = mtp ? 1u : 0u;
-        dcfg.dflash      = dflash ? 1u : 0u;
-        dcfg.loop_passes = rt_->state().num_loop_passes();
-        dcfg.max_context = static_cast<std::int32_t>(options.max_context);
-        sessions_->enable_disk_cache(dcfg);
+        std::uint64_t fingerprint = 0;
+        if (!compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{},
+                                          *rt_, fingerprint)) {
+            spdlog::warn("disk KV cache disabled: could not fingerprint the weight files");
+        } else {
+            dcfg.fingerprint = fingerprint;
+            // Bit 7: FP8, bit 6: FP4 indexer block keys (different snapshot layouts).
+            dcfg.kv_format   = static_cast<std::uint8_t>(
+                static_cast<unsigned>(options.kv_cache) |
+                (options.idx_keys == IdxKeyStorage::FP8 ? 0x80u : 0u) |
+                (options.idx_keys == IdxKeyStorage::FP4 ? 0x40u : 0u));
+            dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
+            dcfg.mtp         = mtp ? 1u : 0u;
+            dcfg.dflash      = dflash ? 1u : 0u;
+            dcfg.loop_passes = rt_->state().num_loop_passes();
+            dcfg.max_context = static_cast<std::int32_t>(options.max_context);
+            sessions_->enable_disk_cache(dcfg);
+        }
     }
 
     const auto& ws = rt_->weights().stats();

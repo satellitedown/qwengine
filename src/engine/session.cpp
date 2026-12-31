@@ -1034,11 +1034,23 @@ bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_positi
     if (it == disk_entries_.end()) return false;
 
     std::ifstream ifs(it->path, std::ios::binary);
-    if (!ifs) {
+    const auto discard = [&](bool remove_file) {
+        if (remove_file) {
+            // Windows keeps the file busy while a stream handle is open.
+            if (ifs.is_open()) ifs.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(it->path, rm_ec);
+            if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
+                spdlog::warn("disk KV cache failed to remove corrupt {}: {}",
+                             it->path.filename().string(), rm_ec.message());
+            }
+        }
         disk_bytes_ -= it->file_bytes;
         disk_entries_.erase(it);
         return false;
-    }
+    };
+
+    if (!ifs) return discard(false);
     DiskHeader hdr{};
     if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) ||
         std::memcmp(hdr.magic, kDiskMagic, sizeof(kDiskMagic)) != 0 ||
@@ -1048,28 +1060,20 @@ bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_positi
         hdr.prefix_hash != it->prefix_hash || hdr.snapshot_bytes != it->snapshot_bytes ||
         hdr.token_count != it->tokens.size() || hdr.vision_count != it->vision.size() ||
         compute_header_crc(hdr, it->tokens, it->vision) != hdr.header_crc) {
-        disk_bytes_ -= it->file_bytes;
-        disk_entries_.erase(it);
-        return false;
+        return discard(true);
     }
     const std::uint64_t token_bytes =
         static_cast<std::uint64_t>(hdr.token_count) * sizeof(std::int32_t);
     const std::uint64_t vision_bytes =
         static_cast<std::uint64_t>(hdr.vision_count) * sizeof(VisionSpan);
     ifs.seekg(static_cast<std::streamoff>(token_bytes + vision_bytes), std::ios::cur);
-    if (!ifs) {
-        disk_bytes_ -= it->file_bytes;
-        disk_entries_.erase(it);
-        return false;
-    }
+    if (!ifs) return discard(true);
     out_payload.resize(it->snapshot_bytes);
     if (!ifs.read(reinterpret_cast<char*>(out_payload.data()),
                   static_cast<std::streamsize>(it->snapshot_bytes)) ||
         fnv1a_payload(out_payload) != hdr.payload_hash) {
         out_payload.clear();
-        disk_bytes_ -= it->file_bytes;
-        disk_entries_.erase(it);
-        return false;
+        return discard(true);
     }
     it->last_use = ++clock_;
     out_position = it->position;

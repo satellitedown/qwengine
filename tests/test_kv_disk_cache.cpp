@@ -284,6 +284,7 @@ try {
                 "load_disk_raw rejects payload checksum mismatch");
         require(reader.disk_entry_count() == 0, "payload-corrupted entry erased");
         require(reader.disk_bytes() == 0, "payload-corrupted bytes released");
+        require(!fs::exists(entry_path), "payload-corrupted file removed from disk");
     }
 
     // 6. LRU eviction under tight max_bytes cap.
