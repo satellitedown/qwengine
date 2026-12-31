@@ -460,6 +460,9 @@ public:
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::shared_ptr<RequestState>> queue;
+    // Scratch copy of the queue's priorities for queue_insert_index/find_next_admittable_index,
+    // guarded by `mu` like `queue`. Reused by clear() so admission and enqueue do not allocate.
+    std::vector<RequestPriority> queued_priorities;
     bool stopping  = false;
     bool active    = false;
     bool available = false;
@@ -584,7 +587,7 @@ private:
                 ++active_norm;
             }
         }
-        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.clear();
         queued_priorities.reserve(queue.size());
         for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
         const auto pick = engine::find_next_admittable_index(
@@ -831,7 +834,7 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         if (vram_held_) request->deadline = Clock::time_point::max();
-        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.clear();
         queued_priorities.reserve(queue.size());
         for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
         const std::size_t pos =
@@ -3137,7 +3140,7 @@ void Engine::Impl::run_concurrent() {
                         ++active_norm;
                     }
                 }
-                std::vector<RequestPriority> queued_priorities;
+                queued_priorities.clear();
                 queued_priorities.reserve(queue.size());
                 for (const auto& q : queue) {
                     queued_priorities.push_back(q->options.execution.priority);
@@ -3217,9 +3220,12 @@ void Engine::Impl::run_concurrent() {
     const bool batching = batch_runner_ != nullptr;
     std::uint64_t round = 0;
     bool round_open     = false;
+    // Reused across rounds; holds pointers into active_list only for the duration of a round.
+    std::vector<ActiveRequest*> ready;
+    ready.reserve(max_act);
     const auto batch_round = [&]() -> bool {
         if (active_list.size() < 2) return false;
-        std::vector<ActiveRequest*> ready;
+        ready.clear();
         for (const auto& a : active_list) {
             if (!batch_ready(*a)) continue;
             bool go = false;
@@ -3280,6 +3286,8 @@ void Engine::Impl::run_concurrent() {
     std::size_t cursor       = 0;
     std::size_t inter_start  = 0;
     std::size_t inter_streak = 0;
+    std::vector<engine::ActiveTurnView> turn_views;
+    turn_views.reserve(max_act);
     for (;;) {
         if (!admit_waiting()) break;
         if (active_list.empty()) {
@@ -3294,8 +3302,7 @@ void Engine::Impl::run_concurrent() {
             cursor     = 0;
             round_open = false;
         }
-        std::vector<engine::ActiveTurnView> turn_views;
-        turn_views.reserve(active_list.size());
+        turn_views.clear();
         bool interactive_active = false;
         bool any_decoding       = false;
         for (const auto& a : active_list) {

@@ -42,7 +42,7 @@ QWENGINE_GPU_PROFILE=0 skips (and removes) the NVIDIA application profile writte
 ~/.nv/nvidia-application-profiles-rc.d/50-qwengine (enables P0 memory clocks on driver >= 595).
 CUDAHOSTCXX selects the host compiler nvcc uses; by default CXX when set, else the first of
 c++, g++, g++-16, g++-15, g++-14, g++-13, g++-12 that the pinned nvcc accepts.
-Requires Linux x86_64, an NVIDIA GPU with >= 24 GB VRAM (Ampere sm_80/86, Ada sm_89, Hopper sm_90,
+Requires Linux x86_64 or aarch64, an NVIDIA GPU with >= 24 GB VRAM (Ampere sm_80/86, Ada sm_89, Hopper sm_90,
 or Blackwell sm_100/120a), an NVIDIA driver for CUDA 13 (580 or newer), git, curl, and a C++20
 compiler. The installer does not install or change GPU drivers.
 HELP

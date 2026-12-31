@@ -124,10 +124,44 @@ target_link_libraries(test_batching PRIVATE
   CUDA::cudart)
 add_test(NAME batching COMMAND test_batching)
 
+add_executable(test_dmtp test_dmtp.cu)
+qwengine_cuda_target(test_dmtp)
+qwengine_oracle_target(test_dmtp)
+qwengine_internal_includes(test_dmtp)
+target_link_libraries(test_dmtp PRIVATE
+  qwengine_kernels_dflash
+  qwengine_kernels_mtp
+  qwengine_kernels_head
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME dmtp COMMAND test_dmtp)
+
+add_executable(test_safetensors test_safetensors.cpp)
+qwengine_internal_includes(test_safetensors)
+target_link_libraries(test_safetensors PRIVATE
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME safetensors COMMAND test_safetensors)
+
+add_executable(test_cli_options test_cli_options.cpp)
+qwengine_internal_includes(test_cli_options)
+target_link_libraries(test_cli_options PRIVATE
+  qwengine_cli_options
+  qwengine_bench_support)
+add_test(NAME cli_options COMMAND test_cli_options)
+
+add_executable(test_http_server test_http_server.cpp)
+qwengine_internal_includes(test_http_server)
+target_link_libraries(test_http_server PRIVATE
+  qwengine_serve_protocol)
+add_test(NAME http_server COMMAND test_http_server)
+
 # CPU-only tests run freely in parallel. GPU tests share one resource lock so ctest -j never runs
 # several GPU workloads at once and exhausts device memory on 24 GB cards.
-set(_qw_cpu_tests text_and_spec tool_call_recovery interactive_fast_lane kv_disk_cache)
+set(_qw_cpu_tests text_and_spec tool_call_recovery interactive_fast_lane kv_disk_cache
+  safetensors cli_options http_server)
 set_tests_properties(${_qw_cpu_tests} PROPERTIES LABELS "cpu")
-foreach(_qw_gpu_test nvfp4_moe ple_and_kernels dflash2 loop draft_shape kv_k4v4 vision batching)
+foreach(_qw_gpu_test nvfp4_moe ple_and_kernels dflash2 loop draft_shape kv_k4v4 vision batching
+  dmtp)
   set_tests_properties(${_qw_gpu_test} PROPERTIES LABELS "gpu" RESOURCE_LOCK gpu)
 endforeach()

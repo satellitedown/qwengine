@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <queue>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -610,6 +610,9 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
 
     static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
     std::string byte_word;
+    std::vector<BpeNode> nodes;
+    std::vector<BpeCandidate> candidates;
+    const LaterBpeCandidate heap_order{};
 
     for (std::size_t begin = 0; begin < normalized.size();) {
         const std::size_t end = qwen_word_end(normalized, begin);
@@ -632,7 +635,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 continue;
             }
         }
-        std::vector<BpeNode> nodes(word.size());
+        nodes.resize(word.size());
         for (std::size_t index = 0; index < word.size(); ++index) {
             const unsigned char byte = static_cast<unsigned char>(word[index]);
             const int symbol         = byte_token_ids[byte];
@@ -647,7 +650,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                         .end      = index + 1};
         }
 
-        std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
+        candidates.clear();
         const auto push_candidate = [&](int left) {
             if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
             const int right = nodes[static_cast<std::size_t>(left)].next;
@@ -656,7 +659,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
                                                 nodes[static_cast<std::size_t>(right)].symbol));
             if (rule == nullptr) { return; }
-            queue.push(BpeCandidate{
+            candidates.push_back(BpeCandidate{
                 .rank             = rule->rank,
                 .left             = left,
                 .right            = right,
@@ -664,13 +667,15 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
                 .right_generation = nodes[static_cast<std::size_t>(right)].generation,
             });
+            std::push_heap(candidates.begin(), candidates.end(), heap_order);
         };
         for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
             push_candidate(static_cast<int>(index));
         }
-        while (!queue.empty()) {
-            const BpeCandidate candidate = queue.top();
-            queue.pop();
+        while (!candidates.empty()) {
+            const BpeCandidate candidate = candidates.front();
+            std::pop_heap(candidates.begin(), candidates.end(), heap_order);
+            candidates.pop_back();
             BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
             BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
             if (!left.live || !right.live || left.next != candidate.right ||
@@ -727,11 +732,11 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    std::string normalized_storage;
+    std::optional<std::string> normalized_storage;
     std::string_view normalized = text;
     if (normalize_nfc) {
-        normalized_storage = uni::normalize_nfc(text);
-        normalized         = normalized_storage;
+        normalized_storage = uni::normalize_nfc_if_needed(text);
+        if (normalized_storage.has_value()) { normalized = *normalized_storage; }
     }
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
@@ -769,14 +774,23 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         for (std::size_t request = 0; request < boundaries.size(); ++request) {
             const std::size_t raw_end = boundaries[request].offset - text_offset;
             if (raw_end != raw_begin) {
-                independently_normalized +=
-                    uni::normalize_nfc(text.substr(raw_begin, raw_end - raw_begin));
+                const std::string_view piece = text.substr(raw_begin, raw_end - raw_begin);
+                if (const auto normalized_piece = uni::normalize_nfc_if_needed(piece)) {
+                    independently_normalized += *normalized_piece;
+                } else {
+                    independently_normalized += piece;
+                }
                 raw_begin = raw_end;
             }
             normalized_boundaries[request] = independently_normalized.size();
         }
         if (raw_begin != text.size()) {
-            independently_normalized += uni::normalize_nfc(text.substr(raw_begin));
+            const std::string_view piece = text.substr(raw_begin);
+            if (const auto normalized_piece = uni::normalize_nfc_if_needed(piece)) {
+                independently_normalized += *normalized_piece;
+            } else {
+                independently_normalized += piece;
+            }
         }
 
         if (independently_normalized != normalized) {

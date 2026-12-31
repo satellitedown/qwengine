@@ -210,6 +210,13 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : path_(path
                   [](const SafetensorsTensor& a, const SafetensorsTensor& b) {
                       return a.offset != b.offset ? a.offset < b.offset : a.name < b.name;
                   });
+        for (std::size_t i = 1; i < tensors_.size(); ++i) {
+            const SafetensorsTensor& prev = tensors_[i - 1];
+            const SafetensorsTensor& cur  = tensors_[i];
+            if (cur.offset < prev.offset + prev.bytes) {
+                fail(path_, "tensor " + cur.name + " data_offsets overlap tensor " + prev.name);
+            }
+        }
         index_.reserve(tensors_.size());
         for (std::size_t i = 0; i < tensors_.size(); ++i) { index_.emplace(tensors_[i].name, i); }
     } catch (...) {

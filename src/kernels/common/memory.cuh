@@ -89,15 +89,7 @@ __device__ __forceinline__ unsigned long long l2_weight_policy(bool read_once) {
 // run time), so toolkits before the validated 13.4 issue the fill without the hint.
 __device__ __forceinline__ void cp_async_cg_policy(void* smem_dst, const void* gmem_src,
                                                    unsigned long long policy) {
-#if QWENGINE_L2_HINTS
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy)
-                 : "memory");
-#else
-    static_cast<void>(policy);
-    cp_async<16, Cache::cg>(smem_dst, gmem_src);
-#endif
+    l2::cp_async16<l2::Evict::first>(smem_dst, gmem_src, policy);
 }
 
 // Stores a key whose consumer runs after a larger weight stream: the evict-last fill keeps the
@@ -121,7 +113,7 @@ __device__ __forceinline__ void discard_l2_line(const void* line) {
 
 // Requests the L2 line holding `address` without waiting for it or touching registers.
 __device__ __forceinline__ void prefetch_l2(const void* address) {
-    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(address));
+    l2::prefetch<l2::Evict::none>(address);
 }
 
 __device__ __forceinline__ void cp_commit() {

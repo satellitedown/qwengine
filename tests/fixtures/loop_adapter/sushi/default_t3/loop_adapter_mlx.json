@@ -1,0 +1,18 @@
+{
+  "num_passes": 3,
+  "core_start": 12,
+  "core_end": 28,
+  "hc_count": 4,
+  "hidden_size": 2048,
+  "delta_rms_match": true,
+  "sushi_compat": true,
+  "s_hat_mode": "rms_match",
+  "mixer_source": "core_exit",
+  "mixer_layers": [
+    15,
+    27
+  ],
+  "loop_cd_omega": 0.15,
+  "loop_cd_ref": "first",
+  "loop_cd_rms_mode": "per_stream"
+}

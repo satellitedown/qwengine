@@ -84,6 +84,10 @@ std::size_t Tensor::bytes() const {
 }
 
 bool Tensor::is_contiguous() const {
+    if (data == nullptr) {
+        // Default-constructed tensors have no storage; only a zero-element shape is contiguous.
+        return ne[0] == 0 || ne[1] == 0 || ne[2] == 0 || ne[3] == 0;
+    }
     std::int64_t expected = static_cast<std::int64_t>(dtype_size(dtype));
     for (int i = 0; i < 4; ++i) {
         if (ne[i] <= 0) { return false; }
@@ -112,6 +116,9 @@ Tensor Tensor::reshape(std::initializer_list<std::int32_t> shape) const { return
 
 Tensor Tensor::slice(int dim, std::int32_t start, std::int32_t len) const {
     if (dim < 0 || dim >= 4) { throw std::invalid_argument("slice dim out of range"); }
+    if (data == nullptr || nb[dim] <= 0) {
+        throw std::invalid_argument("slice requires a non-empty tensor");
+    }
     if (start < 0 || len <= 0 || start > ne[dim] || len > ne[dim] - start) {
         throw std::invalid_argument("slice range out of bounds");
     }

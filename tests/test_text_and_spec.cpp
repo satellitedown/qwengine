@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -31,6 +32,41 @@ void require(bool cond, const char* msg) {
         std::cerr << "FAIL: " << msg << "\n";
         std::exit(1);
     }
+}
+
+std::filesystem::path fixture_root() {
+#ifdef QWENGINE_TEST_FIXTURES_DIR
+    {
+        const std::filesystem::path configured = QWENGINE_TEST_FIXTURES_DIR;
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+#endif
+    if (const char* env = std::getenv("QWENGINE_TEST_FIXTURES_DIR");
+        env != nullptr && env[0] != '\0') {
+        const std::filesystem::path configured(env);
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+    std::error_code ec;
+    const std::filesystem::path beside_source =
+        std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    if (std::filesystem::is_directory(beside_source, ec)) return beside_source;
+    std::filesystem::path dir = std::filesystem::current_path(ec);
+    while (!ec && !dir.empty()) {
+        if (std::filesystem::is_directory(dir / "tests" / "fixtures", ec)) {
+            return dir / "tests" / "fixtures";
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = parent;
+    }
+    require(false, "test fixtures directory not found (set QWENGINE_TEST_FIXTURES_DIR)");
+    return {};
+}
+
+std::filesystem::path fixture_path(const std::filesystem::path& relative) {
+    return fixture_root() / relative;
 }
 
 void test_reasoning_effort_and_cli() {
@@ -747,12 +783,10 @@ void test_allow_strict_tools() {
     std::cout << "  allow strict tools ok\n";
 }
 
-void test_qwen4_frontend_if_present() {
-    const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
-    if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
-        std::cout << "  qwen4 frontend skipped (model dir not present)\n";
-        return;
-    }
+void test_qwen4_frontend() {
+    const std::filesystem::path tok_dir = fixture_path("tokenizer");
+    require(std::filesystem::exists(tok_dir / "tokenizer.json"),
+            "checked-in tokenizer fixture is present");
     auto fe = text::Frontend::load(tok_dir, text::FrontendOptions{{}, 8192});
 
     // 1. Default (high) reasoning starts in reasoning.
@@ -1096,7 +1130,7 @@ int main() {
     test_tool_call_null_argument();
     test_mrope_delta_tracking();
     test_cors_preflight_headers();
-    test_qwen4_frontend_if_present();
+    test_qwen4_frontend();
     std::cout << "PASS\n";
     return 0;
 }

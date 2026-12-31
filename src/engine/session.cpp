@@ -33,7 +33,7 @@ namespace {
 constexpr std::int32_t kMinBranchPosition = 256;
 constexpr std::size_t kDefaultBranchBudgetBytes = 1536ULL << 20;  // 1.5 GiB pageable host RAM
 constexpr char kDiskMagic[8] = {'Q', 'W', 'K', 'V', 'C', '0', '0', '1'};
-constexpr std::uint32_t kDiskVersion = 2;
+constexpr std::uint32_t kDiskVersion = 3;
 
 struct DiskHeader {
     char magic[8];
@@ -51,9 +51,10 @@ struct DiskHeader {
     std::int32_t hist_prev2;
     std::int32_t rope_delta;
     std::uint32_t vision_count;
+    std::uint64_t payload_hash;
     std::uint64_t header_crc;
 };
-static_assert(sizeof(DiskHeader) == 80, "DiskHeader must be tightly packed (80 bytes)");
+static_assert(sizeof(DiskHeader) == 88, "DiskHeader must be tightly packed (88 bytes)");
 static_assert(sizeof(VisionSpan) == 16, "VisionSpan must be tightly packed (16 bytes)");
 
 std::uint64_t fnv1a_update(std::uint64_t h, const void* data, std::size_t n) noexcept {
@@ -82,6 +83,10 @@ std::uint64_t fnv1a_prefix(std::span<const std::int32_t> tokens,
         h = fnv1a_update(h, vision.data(), vision.size() * sizeof(VisionSpan));
     }
     return h;
+}
+
+std::uint64_t fnv1a_payload(std::span<const std::uint8_t> payload) noexcept {
+    return fnv1a_update(14695981039346656037ULL, payload.data(), payload.size());
 }
 
 std::uint64_t compute_header_crc(const DiskHeader& hdr, std::span<const std::int32_t> tokens,
@@ -906,6 +911,7 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
     hdr.hist_prev2     = history.prev2;
     hdr.rope_delta     = rope_delta;
     hdr.vision_count   = static_cast<std::uint32_t>(prefix_vision.size());
+    hdr.payload_hash   = fnv1a_payload(payload);
     hdr.header_crc     = compute_header_crc(hdr, prefix, prefix_vision);
 
     // A unique nonce in the name keeps a (fingerprint, prefix_hash, position) collision from
@@ -1058,7 +1064,8 @@ bool SessionStore::load_disk_raw(std::uint64_t disk_id, std::int32_t& out_positi
     }
     out_payload.resize(it->snapshot_bytes);
     if (!ifs.read(reinterpret_cast<char*>(out_payload.data()),
-                  static_cast<std::streamsize>(it->snapshot_bytes))) {
+                  static_cast<std::streamsize>(it->snapshot_bytes)) ||
+        fnv1a_payload(out_payload) != hdr.payload_hash) {
         out_payload.clear();
         disk_bytes_ -= it->file_bytes;
         disk_entries_.erase(it);

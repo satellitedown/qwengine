@@ -69,6 +69,23 @@ void require(bool cond, const char* msg) {
     if (!cond) throw std::runtime_error(msg);
 }
 
+// Mirrors static_assert(sizeof(DiskHeader) == 88) in src/engine/session.cpp; the test cannot
+// include DiskHeader directly.
+constexpr std::streamoff kDiskHeaderBytes = 88;
+
+void flip_byte_at(const fs::path& path, std::streamoff offset) {
+    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    require(static_cast<bool>(f), "open snapshot file for corruption test");
+    f.seekg(offset);
+    char b = 0;
+    f.read(&b, 1);
+    require(static_cast<bool>(f), "read snapshot byte for corruption test");
+    b ^= 0x55;
+    f.seekp(offset);
+    f.write(&b, 1);
+    require(static_cast<bool>(f), "write snapshot byte for corruption test");
+}
+
 SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_bytes = 16ULL << 20,
                                        std::uint64_t fp = 0x123456789abcdef0ULL) {
     SessionStore::DiskCacheConfig cfg;
@@ -220,13 +237,7 @@ try {
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() == ".qwkv" &&
                 entry.path().filename() != "corrupt.qwkv") {
-                std::fstream f(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
-                f.seekp(80);  // flip a token byte right after DiskHeader (80 bytes)
-                char b = 0;
-                f.read(&b, 1);
-                b ^= 0x55;
-                f.seekp(80);
-                f.write(&b, 1);
+                flip_byte_at(entry.path(), kDiskHeaderBytes);  // first token byte after header
                 break;
             }
         }
@@ -235,11 +246,51 @@ try {
         require(checked.disk_entry_count() == 1, "corrupted token/CRC file rejected");
     }
 
-    // 5. LRU eviction under tight max_bytes cap.
+    // 5. Payload checksum detection: flip a payload byte while leaving the header, token prefix,
+    //    and header CRC intact. Startup accepts the entry, but load_disk_raw must reject it and
+    //    erase it.
+    const fs::path payload_dir = dir / "payload";
+    fs::create_directories(payload_dir);
+    {
+        std::vector<std::int32_t> toks(400, 321);
+        std::vector<std::uint8_t> pay(1024, 0x5Au);
+        {
+            SessionStore writer(4);
+            writer.enable_disk_cache(make_cfg(payload_dir));
+            require(writer.save_disk_raw(300, io::NgramHistory{7, 8}, toks, pay),
+                    "save payload corruption test entry");
+        }
+        fs::path entry_path;
+        for (const auto& entry : fs::directory_iterator(payload_dir)) {
+            if (entry.path().extension() == ".qwkv") {
+                entry_path = entry.path();
+                break;
+            }
+        }
+        require(!entry_path.empty(), "found payload corruption test file");
+        const std::streamoff token_bytes = static_cast<std::streamoff>(300 + 1) * 4;
+        flip_byte_at(entry_path, kDiskHeaderBytes + token_bytes);
+
+        SessionStore reader(4);
+        reader.enable_disk_cache(make_cfg(payload_dir));
+        require(reader.disk_entry_count() == 1, "payload-corrupted entry accepted at scan");
+        auto match = reader.find_best_disk(toks);
+        require(match.has_value() && match->position == 300,
+                "payload-corrupted entry matched by prefix");
+        std::int32_t pos = 0;
+        io::NgramHistory hist{};
+        std::vector<std::uint8_t> loaded;
+        require(!reader.load_disk_raw(match->id, pos, hist, loaded),
+                "load_disk_raw rejects payload checksum mismatch");
+        require(reader.disk_entry_count() == 0, "payload-corrupted entry erased");
+        require(reader.disk_bytes() == 0, "payload-corrupted bytes released");
+    }
+
+    // 6. LRU eviction under tight max_bytes cap.
     const fs::path lru_dir = dir / "lru";
     fs::create_directories(lru_dir);
     {
-        // Each entry ~ 72 + 257*4 + 10000 = 11100 B; cap = 25000 B holds at most 2 entries.
+        // Each entry ~ 88 + 257*4 + 10000 = 11116 B; cap = 25000 B holds at most 2 entries.
         SessionStore lru(4);
         lru.enable_disk_cache(make_cfg(lru_dir, 25000));
         std::vector<std::uint8_t> pay(10000, 0x11u);
@@ -255,7 +306,7 @@ try {
         require(lru.find_best_disk(t2).has_value(), "newest entry kept");
     }
 
-    // 6. Multimodal disk KV persistence: image hash isolation + rope_delta restore.
+    // 7. Multimodal disk KV persistence: image hash isolation + rope_delta restore.
     const fs::path vis_dir = dir / "vision";
     fs::create_directories(vis_dir);
     {
@@ -292,7 +343,7 @@ try {
         }
     }
 
-    // 7. Parked RAM branch prompt-end checkpoint fallback + configurable max_branches (Issue #29).
+    // 8. Parked RAM branch prompt-end checkpoint fallback + configurable max_branches (Issue #29).
     {
         SessionStore store(4);
         require(store.max_branches() == 16, "default max_branches is 16");
@@ -349,7 +400,7 @@ try {
     }
 
     std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
-                "LRU, vision, branch checkpoint)\n");
+                "payload checksum, LRU, vision, branch checkpoint)\n");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

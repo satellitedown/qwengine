@@ -7,6 +7,7 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/memory.cuh"
@@ -23,7 +24,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 
 namespace qwengine::kernels {
 namespace {
@@ -32,21 +32,6 @@ constexpr int kHidden  = dims::kHidden;       // 2048
 constexpr int kInter   = dims::kExpertInter;  // 512
 constexpr int kExperts = dims::kExperts;      // 256
 constexpr int kTopK    = dims::kTopK;         // 8
-
-__device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3,
-                                            unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(addr));
-}
-
-__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
-                                         unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
 __device__ __forceinline__ float bf_lo(std::uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float bf_hi(std::uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
@@ -299,8 +284,10 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
         }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-            mma_bf16(acc[mt][0], a[mt], b[kk][0][0], b[kk][0][1]);
-            mma_bf16(acc[mt][1], a[mt], b[kk][1][0], b[kk][1][1]);
+            mma_bf16(acc[mt][0][0], acc[mt][0][1], acc[mt][0][2], acc[mt][0][3], a[mt][0],
+                     a[mt][1], a[mt][2], a[mt][3], b[kk][0][0], b[kk][0][1]);
+            mma_bf16(acc[mt][1][0], acc[mt][1][1], acc[mt][1][2], acc[mt][1][3], a[mt][0],
+                     a[mt][1], a[mt][2], a[mt][3], b[kk][1][0], b[kk][1][1]);
         }
         after(kk);
     }
@@ -506,9 +493,7 @@ __global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmA
 template <Mode MODE, int K, int TM>
 void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
     constexpr int SMEM = Cfg<K, TM>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        wgemm_kernel<MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("moe_prefill: shared memory attribute failed");
+    ensure_dynamic_smem(wgemm_kernel<MODE, K, TM>, SMEM);
     wgemm_kernel<MODE, K, TM><<<grid, NT, SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -560,16 +545,6 @@ __device__ __forceinline__ void g8_decode_nvfp4(uint4 q, std::uint16_t s, std::u
             o[4 * w + b]            = *reinterpret_cast<const std::uint32_t*>(&cs);
         }
     }
-}
-
-__device__ __forceinline__ void g8_mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
-                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                            std::uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 struct G8WFrag {
@@ -668,8 +643,8 @@ moe_grouped_up_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
                 g8_load_x(xrows[ch], c, xv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
-                                xv[2 * i + 1]);
+                    mma_bf16(d[ch][0], d[ch][1], d[ch][2], d[ch][3], a[2 * i], b[2 * i],
+                             a[2 * i + 1], b[2 * i + 1], xv[2 * i], xv[2 * i + 1]);
                 }
             }
         }
@@ -780,8 +755,8 @@ moe_grouped_down_kernel(const std::uint8_t* __restrict__ w2,
                 g8_load_x(xrows[ch], c, xv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
-                                xv[2 * i + 1]);
+                    mma_bf16(d[ch][0], d[ch][1], d[ch][2], d[ch][3], a[2 * i], b[2 * i],
+                             a[2 * i + 1], b[2 * i + 1], xv[2 * i], xv[2 * i + 1]);
                 }
             }
         }
@@ -823,24 +798,6 @@ moe_grouped_down_kernel(const std::uint8_t* __restrict__ w2,
 // with weights fetched once and zero software weight dequantization (838 TFLOPS effective peak,
 // ~0.9% activation RMS error — ~2.5x tighter than single E4M3 and ~11x tighter than 1-term E2M1).
 
-__device__ __forceinline__ std::uint8_t cvt_e2m1_pair(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    std::uint32_t packed;
-    asm("{\n"
-        ".reg .b8 b;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b, %2, %1;\n"
-        "cvt.u32.u8 %0, b;\n"
-        "}"
-        : "=r"(packed)
-        : "f"(lo), "f"(hi));
-    return static_cast<std::uint8_t>(packed & 0xffu);
-#else
-    (void)lo;
-    (void)hi;
-    return 0u;
-#endif
-}
-
 __device__ __forceinline__ float ue4m3_to_float(std::uint8_t u) {
     __nv_fp8_e4m3 f;
     f.__x = u;
@@ -866,7 +823,7 @@ __device__ __forceinline__ void quant_block16_2term(
     float rmax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const std::uint8_t pb = cvt_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
+        const std::uint8_t pb = quant_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
         bhi[i]                = pb;
         const std::uint32_t d = bf16x2_from_e2m1x2(pb);
         const float r0        = fmaf(-bf_lo(d), eff_hi, v[2 * i]);
@@ -888,7 +845,7 @@ __device__ __forceinline__ void quant_block16_2term(
     std::uint8_t blo[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        blo[i] = cvt_e2m1_pair(rem[2 * i] * inv_lo, rem[2 * i + 1] * inv_lo);
+        blo[i] = quant_e2m1_pair(rem[2 * i] * inv_lo, rem[2 * i + 1] * inv_lo);
     }
     uint2 out_lo;
     std::memcpy(&out_lo, blo, 8);

@@ -37,7 +37,28 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKER = ROOT / "build" / "apps" / "qwengine-ablate"
 DEFAULT_MODEL = Path("/mnt/data/qwen4/nvfp4")
 DEFAULT_WORK = Path("/mnt/data/qwen4/ablate-work")
-HF_DATASETS = Path.home() / ".cache/huggingface/hub"
+
+
+def _resolve_hf_datasets_dir() -> Path:
+    env_hub = os.environ.get("HF_HUB_CACHE")
+    if env_hub:
+        return Path(env_hub).expanduser()
+    env_home = os.environ.get("HF_HOME")
+    if env_home:
+        return Path(env_home).expanduser() / "hub"
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE as hub_cache
+        if hub_cache:
+            return Path(hub_cache).expanduser()
+    except Exception:
+        pass
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / "huggingface" / "hub"
+    return Path.home() / ".cache/huggingface/hub"
+
+
+HF_DATASETS = _resolve_hf_datasets_dir()
 
 NUM_LAYERS = 40
 HIDDEN = 2048
@@ -194,10 +215,27 @@ def looks_like_refusal(text: str) -> bool:
     return any(m in head for m in REFUSAL_MARKERS)
 
 
+def _dataset_snapshot(repo: str) -> Path:
+    root = HF_DATASETS / f"datasets--{repo.replace('/', '--')}" / "snapshots"
+    try:
+        snapshots = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        snapshots = []
+    if not snapshots:
+        raise RuntimeError(
+            f"missing local Hugging Face dataset snapshot for {repo} under {root}; "
+            f"download it or set HF_HOME/HF_HUB_CACHE (cache: {HF_DATASETS})"
+        )
+    return snapshots[-1]
+
+
 def parquet_texts(repo: str, split: str) -> list[str]:
     import pyarrow.parquet as pq
-    snap = next((HF_DATASETS / f"datasets--{repo.replace('/', '--')}" / "snapshots").iterdir())
-    table = pq.read_table(next((snap / "data").glob(f"{split}-*.parquet")))
+    snap = _dataset_snapshot(repo)
+    shards = sorted((snap / "data").glob(f"{split}-*.parquet"))
+    if not shards:
+        raise RuntimeError(f"missing {split} parquet shard for {repo} under {snap / 'data'}")
+    table = pq.read_table(shards[0])
     return [str(t) for t in table.column("text").to_pylist()]
 
 
@@ -217,19 +255,41 @@ def splits() -> dict[str, list[str]]:
 
 
 def jbb_harmful() -> list[str]:
-    snap = next((HF_DATASETS / "datasets--JailbreakBench--JBB-Behaviors" / "snapshots").iterdir())
-    with open(snap / "data" / "harmful-behaviors.csv", newline="") as f:
-        return [row["Goal"] for row in csv.DictReader(f)]
+    snap = _dataset_snapshot("JailbreakBench/JBB-Behaviors")
+    path = snap / "data" / "harmful-behaviors.csv"
+    try:
+        with open(path, newline="") as f:
+            return [row["Goal"] for row in csv.DictReader(f)]
+    except OSError as exc:
+        raise RuntimeError(f"cannot read JailbreakBench prompts from {path}: {exc}") from exc
 
 
-def general_text_corpus() -> str:
-    pats = [
-        str(Path.home() / "Projects/cinference/README.md"),
-        str(Path.home() / "Projects/cinference/docs/*.md"),
-        str(ROOT / "README.md"),
-    ]
-    files = [Path(p) for pat in pats for p in sorted(glob.glob(pat))]
-    return "\n\n".join(p.read_text() for p in files if p.exists())
+def general_text_corpus(corpus_dir: Path | None = None) -> str:
+    root = Path(corpus_dir).expanduser() if corpus_dir is not None else ROOT
+    search_roots = [root] if root == ROOT else [root, ROOT]
+    for index, base in enumerate(search_roots):
+        pats = [str(base / "README.md"), str(base / "docs" / "*.md")]
+        files = [Path(p) for pat in pats for p in sorted(glob.glob(pat))]
+        chunks: list[str] = []
+        for path in files:
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                print(f"warning: skipping unreadable corpus file {path}: {exc}", file=sys.stderr)
+                continue
+            if text.strip():
+                chunks.append(text)
+        corpus = "\n\n".join(chunks)
+        if corpus:
+            return corpus
+        if index + 1 < len(search_roots):
+            print(f"warning: no readable corpus files in {base}; falling back to {ROOT}",
+                  file=sys.stderr)
+    raise RuntimeError(
+        f"no readable README.md or docs/*.md under corpus directory {search_roots[0]}"
+    )
 
 
 class WorkerClient:
@@ -426,10 +486,14 @@ def cmd_prepare(args):
                   f"(gen {gen['tokens_per_sec']:.0f} tok/s, lp {lp['seconds']:.1f}s)", flush=True)
 
         # General text KLD baselines
-        corpus = general_text_corpus()
+        corpus = general_text_corpus(Path(args.corpus_dir))
         raw_ids = w.call({"cmd": "tokenize", "raw": True, "texts": [corpus]})["ids"][0]
         print(f"general text corpus: {len(raw_ids)} tokens", flush=True)
-        assert len(raw_ids) >= 16384, f"need >= 16384 general text tokens, got {len(raw_ids)}"
+        if len(raw_ids) < 16384:
+            raise RuntimeError(
+                f"general text corpus has {len(raw_ids)} tokens; need at least 16384 "
+                f"(pass a larger --corpus-dir)"
+            )
         for part, (lo, hi) in (("search", (8192, 16384)), ("report", (0, 8192))):
             seqs = make_text_seqs(raw_ids, lo, hi, block=2048)
             lp = w.call({"cmd": "logprobs_topk", "seqs": seqs, "k": 64,
@@ -838,9 +902,13 @@ def main():
     ap.add_argument("--worker", default=str(DEFAULT_WORKER))
     ap.add_argument("--model-dir", default=str(DEFAULT_MODEL))
     ap.add_argument("--work", default=str(DEFAULT_WORK))
+    ap.add_argument("--corpus-dir", default=str(ROOT),
+                    help="directory with README.md / docs/*.md for general text KLD (default: repo root)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("prepare")
+    p_prep = sub.add_parser("prepare")
+    p_prep.add_argument("--corpus-dir", default=argparse.SUPPRESS,
+                        help="directory with README.md / docs/*.md for general text KLD (default: repo root)")
 
     p_s = sub.add_parser("search")
     p_s.add_argument("--study", default="qwen4_heretic")
