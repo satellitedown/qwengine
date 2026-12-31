@@ -418,8 +418,55 @@ try {
         require(m_t2.has_value() && m_t2->position == 420, "turn 2 matched at 420");
     }
 
+    // 9. Two stores sharing one directory (separate processes): conflicting writers deduplicate
+    //    by directory scan and enforce the cap across all files for this fingerprint.
+    {
+        const fs::path shared_dir = dir / "shared";
+        fs::create_directories(shared_dir);
+        const auto dir_usage = [&](const fs::path& d) {
+            std::pair<std::size_t, std::uint64_t> usage{0, 0};
+            for (const auto& entry : fs::directory_iterator(d)) {
+                if (entry.path().extension() != ".qwkv") continue;
+                ++usage.first;
+                usage.second += entry.file_size();
+            }
+            return usage;
+        };
+        const auto cfg = make_cfg(shared_dir, 25000);
+        {
+            SessionStore a(4), b(4);
+            a.enable_disk_cache(cfg);
+            b.enable_disk_cache(cfg);
+            const std::vector<std::int32_t> toks(300, 4242);
+            const std::vector<std::uint8_t> pay(10000, 0x44u);
+            require(a.save_disk_raw(256, io::NgramHistory{1, 2}, toks, pay),
+                    "shared save A");
+            require(b.save_disk_raw(256, io::NgramHistory{1, 2}, toks, pay),
+                    "shared save B deduplicates against A");
+            const auto [files, bytes] = dir_usage(shared_dir);
+            require(files == 1, "concurrent writers publish one snapshot");
+            require(b.disk_entry_count() == 0 && b.disk_bytes() == 0,
+                    "cross-process duplicate adds no duplicate accounting");
+        }
+        {
+            SessionStore c(4), d(4);
+            c.enable_disk_cache(cfg);
+            d.enable_disk_cache(cfg);
+            for (int k = 0; k < 4; ++k) {
+                std::vector<std::int32_t> toks(300, 6000 + k * 10);
+                const std::vector<std::uint8_t> pay(10000, static_cast<std::uint8_t>(0x50 + k));
+                SessionStore& writer = (k % 2 == 0) ? c : d;
+                require(writer.save_disk_raw(256, io::NgramHistory{k, k + 1}, toks, pay),
+                        "shared directory save");
+                const auto [files, bytes] = dir_usage(shared_dir);
+                require(files >= 1 && bytes <= 25000,
+                        "shared directory cap enforced across stores");
+            }
+        }
+    }
+
     std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
-                "payload checksum, LRU, vision, branch checkpoint)\n");
+                "payload checksum, LRU, vision, branch checkpoint, shared dir)\n");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

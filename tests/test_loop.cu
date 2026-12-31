@@ -3,8 +3,10 @@
 #include "core/model_dims.h"
 #include "kernels/linear/linear.h"
 #include "kernels/loop/loop_ops.h"
+#include "model/dflash_weights.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
+#include "model/weights.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -13,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -52,6 +55,13 @@ std::filesystem::path fixture_root() {
     std::fprintf(stderr,
                  "FAIL: test fixtures directory not found (set QWENGINE_TEST_FIXTURES_DIR)\n");
     std::exit(1);
+}
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        std::exit(1);
+    }
 }
 
 float bf16_round(float v) { return __bfloat162float(__float2bfloat16(v)); }
@@ -358,6 +368,56 @@ void test_state_and_weights(cudaStream_t s) {
     std::printf("PASS test_loop_weights_fixture (mlx == sushi max_diff=%g)\n", max_diff);
 }
 
+void test_checkpoint_validation(cudaStream_t s) {
+    {
+        model::ModelWeights weights;
+        for (const std::int32_t bad : {-1, static_cast<std::int32_t>(dims::kVocab)}) {
+            bool threw = false;
+            try {
+                weights.build_draft_head({bad}, s);
+            } catch (const std::runtime_error&) { threw = true; }
+            require(threw, "draft vocab id out of range rejected");
+        }
+    }
+
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("qwengine_test_dflash_cfg_" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    require(!ec, "create dflash config temp dir");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{dir};
+    const auto load_bad = [&](std::int32_t mask, const std::string& tids, bool expect_mask) {
+        std::ofstream out(dir / "config.json", std::ios::trunc);
+        out << R"({"hidden_size":2048,"num_hidden_layers":5,"intermediate_size":6144,)"
+            << R"("num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,)"
+            << R"("dflash_config":{"mask_token_id":)" << mask << R"(,"target_layer_ids":)"
+            << tids << "}}";
+        out.close();
+        bool threw = false;
+        try {
+            (void)model::DFlashWeights::load(dir, s);
+        } catch (const std::exception& error) {
+            threw          = true;
+            const std::string message = error.what();
+            require(message.find(expect_mask ? "mask_token_id" : "target_layer_id") !=
+                        std::string::npos,
+                    "dflash config error names the invalid field");
+        }
+        require(threw, "malformed dflash config rejected");
+    };
+    load_bad(-1, "[0,8,16,24,32]", true);
+    load_bad(static_cast<std::int32_t>(dims::kVocab), "[0,8,16,24,32]", true);
+    load_bad(248068, "[0,8,16,24,2147483647]", false);
+    std::printf("PASS test_checkpoint_validation\n");
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +426,7 @@ int main() {
     test_workspace_entry(s);
     test_mixer_and_cd(s);
     test_state_and_weights(s);
+    test_checkpoint_validation(s);
     CUDA_CHECK(cudaStreamDestroy(s));
     return 0;
 }

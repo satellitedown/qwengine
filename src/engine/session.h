@@ -254,6 +254,10 @@ public:
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 
 private:
+    // Enforces the per-fingerprint directory cap across all processes sharing the cache directory.
+    // Caller holds the directory lock; `keep_path` is the snapshot just published.
+    void enforce_disk_directory_cap_locked(const std::filesystem::path& keep_path);
+
     std::uint32_t slots_;
     bool mtp_layer_;
     std::uint64_t clock_          = 0;

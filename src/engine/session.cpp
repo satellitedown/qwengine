@@ -24,6 +24,8 @@
 #include <process.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -167,6 +169,140 @@ long tmp_owner_pid(const std::string& fname) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
     }
     return pid;
+}
+
+// Serializes disk-cache mutations across processes sharing one --kv-cache-dir. The lock file is
+// not a .qwkv snapshot and is ignored by scans. Failure to lock is non-fatal (the save path will
+// still report its own I/O failure if the directory is unusable).
+class DiskCacheLock {
+public:
+    explicit DiskCacheLock(const std::filesystem::path& dir) {
+#if defined(_WIN32)
+        const std::filesystem::path lock_path = dir / ".qwkv.lock";
+        handle_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) {
+                CloseHandle(handle_);
+                handle_ = INVALID_HANDLE_VALUE;
+            }
+        }
+#else
+        const std::string lock_path = (dir / ".qwkv.lock").string();
+        for (;;) {
+            fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+            if (fd_ >= 0 || errno != EINTR) break;
+        }
+        if (fd_ >= 0) {
+            while (::flock(fd_, LOCK_EX) != 0) {
+                if (errno == EINTR) continue;
+                ::close(fd_);
+                fd_ = -1;
+                break;
+            }
+        }
+#endif
+    }
+
+    ~DiskCacheLock() {
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            (void)UnlockFileEx(handle_, 0, 1, 0, &ov);
+            (void)CloseHandle(handle_);
+        }
+#else
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            (void)::close(fd_);
+        }
+#endif
+    }
+
+    DiskCacheLock(const DiskCacheLock&)            = delete;
+    DiskCacheLock& operator=(const DiskCacheLock&) = delete;
+
+private:
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+bool disk_file_matches_duplicate(const std::filesystem::path& path,
+                                 const SessionStore::DiskCacheConfig& cfg,
+                                 std::int32_t position, std::span<const std::int32_t> prefix,
+                                 std::span<const VisionSpan> prefix_vision,
+                                 std::uint64_t prefix_hash, std::uint64_t payload_hash,
+                                 std::uint64_t snapshot_bytes) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+    const std::uint64_t fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize < sizeof(DiskHeader)) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    DiskHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, kDiskMagic, sizeof(kDiskMagic)) != 0 ||
+        hdr.version != kDiskVersion || hdr.fingerprint != cfg.fingerprint ||
+        hdr.flags != make_disk_flags(cfg) || hdr.kv_format != cfg.kv_format ||
+        hdr.loop_passes != cfg.loop_passes || hdr.position != position ||
+        hdr.snapshot_bytes != snapshot_bytes || hdr.prefix_hash != prefix_hash ||
+        hdr.payload_hash != payload_hash || hdr.token_count != prefix.size() ||
+        hdr.vision_count != prefix_vision.size()) {
+        return false;
+    }
+    const std::uint64_t token_bytes =
+        static_cast<std::uint64_t>(prefix.size()) * sizeof(std::int32_t);
+    const std::uint64_t vision_bytes =
+        static_cast<std::uint64_t>(prefix_vision.size()) * sizeof(VisionSpan);
+    std::uint64_t remaining = fsize - sizeof(DiskHeader);
+    if (token_bytes > remaining || vision_bytes > remaining - token_bytes) return false;
+    remaining -= token_bytes + vision_bytes;
+    if (remaining != snapshot_bytes) return false;
+    std::vector<std::int32_t> tokens(prefix.size());
+    std::vector<VisionSpan> vision(prefix_vision.size());
+    if (token_bytes > 0 &&
+        !ifs.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(token_bytes))) {
+        return false;
+    }
+    if (vision_bytes > 0 &&
+        !ifs.read(reinterpret_cast<char*>(vision.data()),
+                  static_cast<std::streamsize>(vision_bytes))) {
+        return false;
+    }
+    return tokens == std::vector<std::int32_t>(prefix.begin(), prefix.end()) &&
+           vision == std::vector<VisionSpan>(prefix_vision.begin(), prefix_vision.end()) &&
+           compute_header_crc(hdr, tokens, vision) == hdr.header_crc;
+}
+
+bool find_existing_disk_duplicate(const SessionStore::DiskCacheConfig& cfg,
+                                  std::int32_t position, std::span<const std::int32_t> prefix,
+                                  std::span<const VisionSpan> prefix_vision,
+                                  std::uint64_t prefix_hash, std::uint64_t payload_hash,
+                                  std::uint64_t snapshot_bytes) {
+    char name_prefix[128];
+    std::snprintf(name_prefix, sizeof(name_prefix), "%016llx_%016llx_p%d_",
+                  static_cast<unsigned long long>(cfg.fingerprint),
+                  static_cast<unsigned long long>(prefix_hash), position);
+    const std::string prefix_string(name_prefix);
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(cfg.dir, iter_ec), end; !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        const std::filesystem::directory_entry& dirent = *it;
+        std::error_code ec;
+        if (!dirent.is_regular_file(ec) || ec) continue;
+        if (dirent.path().extension() != ".qwkv") continue;
+        const std::string fname = dirent.path().filename().string();
+        if (fname.rfind(prefix_string, 0) != 0) continue;
+        if (disk_file_matches_duplicate(dirent.path(), cfg, position, prefix, prefix_vision,
+                                        prefix_hash, payload_hash, snapshot_bytes)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool process_is_alive(long pid) {
@@ -680,6 +816,7 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         spdlog::warn("disk KV cache disabled: cannot create {}: {}", cfg.dir.string(), ec.message());
         return;
     }
+    DiskCacheLock dir_lock(cfg.dir);
 
     const std::uint32_t expect_flags = make_disk_flags(cfg);
     struct Loaded {
@@ -844,10 +981,64 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         }
     }
 
+    enforce_disk_directory_cap_locked({});
     disk_enabled_ = true;
     spdlog::info("disk KV prefix cache: {} entries ({:.1f} MiB / {:.1f} GiB cap) in {}",
                  disk_entries_.size(), double(disk_bytes_) / double(1ULL << 20),
                  double(disk_cfg_.max_bytes) / double(1ULL << 30), cfg.dir.string());
+}
+
+void SessionStore::enforce_disk_directory_cap_locked(const std::filesystem::path& keep_path) {
+    struct FileInfo {
+        std::filesystem::path path;
+        std::uint64_t bytes = 0;
+        std::filesystem::file_time_type mtime{};
+    };
+    char fp_prefix_buf[32];
+    std::snprintf(fp_prefix_buf, sizeof(fp_prefix_buf), "%016llx_",
+                  static_cast<unsigned long long>(disk_cfg_.fingerprint));
+    const std::string fp_prefix(fp_prefix_buf);
+    std::vector<FileInfo> files;
+    std::uint64_t total = 0;
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(disk_cfg_.dir, iter_ec), end; !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        const std::filesystem::directory_entry& dirent = *it;
+        std::error_code ec;
+        if (!dirent.is_regular_file(ec) || ec) continue;
+        if (dirent.path().extension() != ".qwkv") continue;
+        const std::string fname = dirent.path().filename().string();
+        if (fname.rfind(fp_prefix, 0) != 0) continue;
+        const std::uint64_t bytes = dirent.file_size(ec);
+        if (ec) continue;
+        const auto mtime = dirent.last_write_time(ec);
+        if (ec) continue;
+        files.push_back(FileInfo{dirent.path(), bytes, mtime});
+        total += bytes;
+    }
+    if (iter_ec || total <= disk_cfg_.max_bytes) return;
+    std::sort(files.begin(), files.end(), [](const FileInfo& a, const FileInfo& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.path < b.path;
+    });
+    for (const FileInfo& f : files) {
+        if (total <= disk_cfg_.max_bytes) return;
+        if (f.path == keep_path) continue;
+        std::error_code rm_ec;
+        std::filesystem::remove(f.path, rm_ec);
+        if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
+            spdlog::warn("disk KV cache failed to evict {}: {}", f.path.filename().string(),
+                         rm_ec.message());
+            continue;
+        }
+        total -= f.bytes;
+        const auto it = std::find_if(disk_entries_.begin(), disk_entries_.end(),
+                                     [&](const DiskEntry& e) { return e.path == f.path; });
+        if (it != disk_entries_.end()) {
+            disk_bytes_ -= it->file_bytes;
+            disk_entries_.erase(it);
+        }
+    }
 }
 
 std::optional<SessionStore::BranchMatch>
@@ -915,6 +1106,7 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
     const std::uint64_t total_bytes =
         sizeof(DiskHeader) + token_bytes + vision_bytes + payload.size();
     if (total_bytes > disk_cfg_.max_bytes) return false;
+    DiskCacheLock dir_lock(disk_cfg_.dir);
 
     DiskHeader hdr{};
     std::memcpy(hdr.magic, kDiskMagic, sizeof(kDiskMagic));
@@ -933,6 +1125,10 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
     hdr.vision_count   = static_cast<std::uint32_t>(prefix_vision.size());
     hdr.payload_hash   = fnv1a_payload(payload);
     hdr.header_crc     = compute_header_crc(hdr, prefix, prefix_vision);
+    if (find_existing_disk_duplicate(disk_cfg_, position, prefix, prefix_vision, ph,
+                                     hdr.payload_hash, payload.size())) {
+        return true;
+    }
 
     // A unique nonce in the name keeps a (fingerprint, prefix_hash, position) collision from
     // overwriting another entry's live file.
@@ -1038,6 +1234,7 @@ bool SessionStore::save_disk_raw(std::int32_t position, const io::NgramHistory& 
             disk_entries_.erase(it);
         }
     }
+    enforce_disk_directory_cap_locked(final_path);
     spdlog::info("saved disk KV snapshot at {} tokens ({:.1f} MiB, {} cached)", position,
                  double(total_bytes) / double(1ULL << 20), disk_entries_.size());
     return true;
