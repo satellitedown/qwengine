@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,8 @@ struct CodepointSpan {
 };
 
 std::string normalize_nfc(std::string_view text);
+// Returns nullopt when text is ASCII and therefore already in NFC, so callers can avoid a copy.
+std::optional<std::string> normalize_nfc_if_needed(std::string_view text);
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
                                 std::string_view context);
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context);

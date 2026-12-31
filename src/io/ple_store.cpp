@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -18,9 +19,37 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace qwengine::io {
 namespace {
+
+std::uint64_t runtime_page_size() noexcept {
+#if defined(_WIN32)
+    static const std::uint64_t kPageSize = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize ? static_cast<std::uint64_t>(info.dwPageSize)
+                               : std::uint64_t{4096};
+    }();
+#else
+    static const std::uint64_t kPageSize = [] {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<std::uint64_t>(ps) : std::uint64_t{4096};
+    }();
+#endif
+    return kPageSize;
+}
 
 struct Fp8E4M3Luts {
     std::array<float, 256> fval{};
@@ -114,22 +143,27 @@ void ngram_row_ids(const PleParams& p, const std::int32_t* tokens, int T,
                    const NgramHistory& history, std::uint64_t* out) {
     std::int32_t prev1    = history.prev1;
     std::int32_t prev2    = history.prev2;
-    const std::int64_t m0 = p.multipliers[0];
-    const std::int64_t m1 = p.multipliers[1];
-    const std::int64_t m2 = p.multipliers[2];
+    // Hash products wrap in 64-bit two's complement (no signed overflow UB); the final modulo is
+    // the non-negative Python `%` so a negative mixed value cannot produce a negative row index.
+    const std::uint64_t m0 = static_cast<std::uint64_t>(p.multipliers[0]);
+    const std::uint64_t m1 = static_cast<std::uint64_t>(p.multipliers[1]);
+    const std::uint64_t m2 = static_cast<std::uint64_t>(p.multipliers[2]);
     for (int t = 0; t < T; ++t) {
         const std::int32_t x0     = tokens[t];
         const std::int32_t h1     = prev1;
         const std::int32_t h2     = (prev1 == p.eos) ? p.eos : prev2;
-        const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * m0) ^
-                                    (static_cast<std::int64_t>(h1) * m1);
-        const std::int64_t mixed3 = mixed2 ^ (static_cast<std::int64_t>(h2) * m2);
-        std::uint64_t* row        = out + static_cast<std::size_t>(t) * kNgramHeads;
-        for (int h = 0; h < kNgramHeadsPerOrder; ++h) {
-            row[h] = static_cast<std::uint64_t>(mixed2 % p.head_sizes[h] + p.head_offsets[h]);
-        }
-        for (int h = kNgramHeadsPerOrder; h < kNgramHeads; ++h) {
-            row[h] = static_cast<std::uint64_t>(mixed3 % p.head_sizes[h] + p.head_offsets[h]);
+        const std::uint64_t mixed2 = (static_cast<std::uint64_t>(static_cast<std::int64_t>(x0)) * m0) ^
+                                     (static_cast<std::uint64_t>(static_cast<std::int64_t>(h1)) * m1);
+        const std::uint64_t mixed3 =
+            mixed2 ^ (static_cast<std::uint64_t>(static_cast<std::int64_t>(h2)) * m2);
+        std::uint64_t* row = out + static_cast<std::size_t>(t) * kNgramHeads;
+        for (int h = 0; h < kNgramHeads; ++h) {
+            const std::int64_t mixed = static_cast<std::int64_t>(h < kNgramHeadsPerOrder ? mixed2
+                                                                                        : mixed3);
+            const std::int64_t size  = p.head_sizes[h];
+            std::int64_t rem         = mixed % size;
+            if (rem < 0) rem += size;
+            row[h] = static_cast<std::uint64_t>(rem + p.head_offsets[h]);
         }
         prev2 = prev1;
         prev1 = x0;
@@ -150,6 +184,11 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
     read_i64(std::string(kPrefix) + "layer_multipliers", params_.multipliers, 3);
     read_i64(std::string(kPrefix) + "ngram_heads_vocab_sizes", params_.head_sizes, kNgramHeads);
     read_i64(std::string(kPrefix) + "ngram_heads_offsets", params_.head_offsets, kNgramHeads);
+    for (int h = 0; h < kNgramHeads; ++h) {
+        if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0) {
+            throw std::runtime_error("PleStore: invalid head range");
+        }
+    }
 
     {
         const std::string ws_name = std::string(kPrefix) + "ngram_embedding.weight_scale";
@@ -209,13 +248,24 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
                 shard_base_[std::size_t(s)] = it->second + ref->offset;
             }
         }
+        if (params_.shard_rows == 0 ||
+            params_.shard_rows > std::numeric_limits<std::uint64_t>::max() / kNgramShards) {
+            throw std::runtime_error("PleStore: invalid shard row count");
+        }
         params_.total_rows = params_.shard_rows * kNgramShards;
 #if defined(__SIZEOF_INT128__)
-        if (params_.shard_rows > 0) {
+        if (params_.shard_rows > 1) {
             shard_rcp_ = static_cast<std::uint64_t>((static_cast<unsigned __int128>(1) << 64) /
                                                     params_.shard_rows);
         }
 #endif
+        for (int h = 0; h < kNgramHeads; ++h) {
+            const std::uint64_t head_end = static_cast<std::uint64_t>(params_.head_offsets[h]) +
+                                           static_cast<std::uint64_t>(params_.head_sizes[h]);
+            if (head_end > params_.total_rows) {
+                throw std::runtime_error("PleStore: head range exceeds total PLE rows");
+            }
+        }
         if (int4_) load_resident_int4();
         else {
             mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
@@ -224,13 +274,6 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
     } catch (...) {
         release_host_mappings();
         throw;
-    }
-    for (int h = 0; h < kNgramHeads; ++h) {
-        if (params_.head_sizes[h] <= 0 || params_.head_offsets[h] < 0 ||
-            static_cast<std::uint64_t>(params_.head_offsets[h] + params_.head_sizes[h]) >
-                params_.total_rows) {
-            throw std::runtime_error("PleStore: head range exceeds total PLE rows");
-        }
     }
 }
 
@@ -260,18 +303,28 @@ void PleStore::read_shard(int s, void* dst) const {
 }
 
 void PleStore::load_resident_int4() {
-    const auto t0                       = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr std::size_t kHugePageBytes = 2ULL << 20;
+    if (params_.shard_rows >
+        std::numeric_limits<std::uint64_t>::max() /
+            (static_cast<std::uint64_t>(kNgramShards) * kNgramInt4RowBytes)) {
+        throw std::runtime_error("PleStore: resident INT4 table size overflows");
+    }
     const std::uint64_t dst_shard_bytes = params_.shard_rows * kNgramInt4RowBytes;
-    const std::size_t total             = static_cast<std::size_t>(dst_shard_bytes * kNgramShards);
-    const std::uint64_t avail           = query_mem_available_bytes();
-    const std::uint64_t need            = static_cast<std::uint64_t>(total) + (2ULL << 30);
+    const std::uint64_t total_bytes     = dst_shard_bytes * kNgramShards;
+    if (total_bytes > std::numeric_limits<std::size_t>::max() - (kHugePageBytes - 1) ||
+        total_bytes > std::numeric_limits<std::uint64_t>::max() - (2ULL << 30)) {
+        throw std::runtime_error("PleStore: resident INT4 table size overflows");
+    }
+    const std::size_t total = static_cast<std::size_t>(total_bytes);
+    const std::uint64_t avail = query_mem_available_bytes();
+    const std::uint64_t need  = total_bytes + (2ULL << 30);
     if (avail > 0 && avail < need) {
         throw std::runtime_error(
             "PleStore: QWENGINE_PLE_INT4=1 needs ~" +
             std::to_string((need + (1ULL << 29)) >> 30) + " GiB available RAM (" +
             std::to_string(avail >> 30) + " GiB available); unset QWENGINE_PLE_INT4 to use mmap");
     }
-    constexpr std::size_t kHugePageBytes = 2ULL << 20;
     const std::size_t alloc_bytes =
         (total + kHugePageBytes - 1) & ~(kHugePageBytes - 1);
     void* buf = sys::alloc_aligned_region(alloc_bytes, kHugePageBytes);
@@ -342,6 +395,8 @@ void PleStore::load_resident_int4() {
 
 void PleStore::release_host_mappings() {
     stop_prewarm();
+    // Drain the async gather pool before unmapping: in-flight workers still read shard_base_.
+    stop_gather_pool();
     for (const auto& m : mappings_) {
         if (m.addr) sys::unmap(m.addr, m.length);
     }
@@ -398,6 +453,7 @@ void PleStore::start_background_prewarm(bool allow_partial) {
         targets.reserve(mappings_.size());
         for (const auto& m : mappings_) targets.push_back(PrewarmTarget{m.path, m.addr, 0, m.length});
     } else {
+        const std::uint64_t page = runtime_page_size();
         for (const ShardLocation& loc : shard_locs_) {
             if (budget == 0) break;
             const MappedFile* mf = nullptr;
@@ -406,7 +462,7 @@ void PleStore::start_background_prewarm(bool allow_partial) {
             }
             if (mf == nullptr || loc.offset + loc.bytes > mf->length) continue;
             // Page-align the start so the mincore residency check accepts the address.
-            const std::uint64_t start = loc.offset & ~std::uint64_t{4095};
+            const std::uint64_t start = loc.offset & ~(page - 1);
             const auto len            = static_cast<std::size_t>(
                 std::min<std::uint64_t>(loc.offset + loc.bytes - start, budget));
             targets.push_back(PrewarmTarget{loc.path, static_cast<std::uint8_t*>(mf->addr) + start,
@@ -544,17 +600,25 @@ void PleStore::stop_gather_pool() {
 
 const std::uint8_t* PleStore::row_address(std::uint64_t row) const noexcept {
     const std::uint64_t sr = params_.shard_rows;
+    std::uint64_t shard    = 0;
+    std::uint64_t local    = 0;
 #if defined(__SIZEOF_INT128__)
-    std::uint64_t shard =
-        static_cast<std::uint64_t>((static_cast<unsigned __int128>(row) * shard_rcp_) >> 64);
-    std::uint64_t local = row - shard * sr;
-    if (local >= sr) {
-        ++shard;
-        local -= sr;
+    if (shard_rcp_ != 0) {
+        shard = static_cast<std::uint64_t>(
+            (static_cast<unsigned __int128>(row) * shard_rcp_) >> 64);
+        local = row - shard * sr;
+        if (local >= sr) {
+            ++shard;
+            local -= sr;
+        }
+    } else {
+        // shard_rows == 1 (or a target without 128-bit math): use exact division.
+        shard = row / sr;
+        local = row - shard * sr;
     }
 #else
-    const std::uint64_t shard = row / sr;
-    const std::uint64_t local = row - shard * sr;
+    shard = row / sr;
+    local = row - shard * sr;
 #endif
     return shard_base_[static_cast<std::size_t>(shard)] + local * row_bytes_;
 }
@@ -659,7 +723,7 @@ void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramH
                                  int B, std::uint8_t* staging) {
     if (async_active_) gather_tokens_finish();
     if (B <= 0 || W <= 0) return;
-    if (B * W > kAsyncMaxT) {
+    if (B > kAsyncMaxT / W) {
         throw std::invalid_argument("PleStore::gather_seqs_begin: more than 32 rows");
     }
     const std::size_t n = static_cast<std::size_t>(B) * W * kNgramHeads;

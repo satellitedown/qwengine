@@ -183,8 +183,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     return prepared;
 }
 
-int GenerationService::count_prompt_tokens(const GenerationRequest& request,
-                                           std::function<bool()> is_cancelled) const {
+std::uint32_t GenerationService::count_prompt_tokens(
+    const GenerationRequest& request, std::function<bool()> is_cancelled) const {
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.engine.pending_timeout_ms);
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
@@ -194,8 +194,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             .deadline     = deadline,
             .cancellation = CancellationView(is_cancelled),
         };
-        const int prompt_tokens =
-            static_cast<int>(engine_->count_tokens(std::move(input), control));
+        const std::uint32_t prompt_tokens = engine_->count_tokens(std::move(input), control);
         check_preparation_control(deadline, is_cancelled);
         return prompt_tokens;
     } catch (const ApiException&) { throw; } catch (const qwengine::RequestError& exception) {

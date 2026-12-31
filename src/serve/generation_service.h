@@ -110,8 +110,8 @@ public:
                                           GenerationConsumerMode consumer_mode,
                                           qwengine::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled = {}) const;
-    [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
-                                          std::function<bool()> is_cancelled = {}) const;
+    [[nodiscard]] std::uint32_t count_prompt_tokens(
+        const GenerationRequest& req, std::function<bool()> is_cancelled = {}) const;
 
     // Consumes prepared.generation. A PreparedRequest is single-use.
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,

@@ -21,13 +21,16 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -103,6 +106,47 @@ qwengine::ChatRole parse_role(std::string_view role) {
     throw std::invalid_argument("unknown role: " + std::string(role));
 }
 
+int parse_int_in(const char* text, const char* label, int lo, int hi) {
+    char* end        = nullptr;
+    errno            = 0;
+    const long value = std::strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || value < lo || value > hi) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<int>(value);
+}
+
+float parse_float_in(const char* text, const char* label, float lo, float hi) {
+    char* end          = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(value) || value < lo || value > hi) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<float>(value);
+}
+
+std::string ablate_usage() {
+    return "Usage: qwengine-ablate --model-dir PATH [options]\n\n"
+           "Persistent JSON-line GPU worker for directional abliteration (stdin/stdout).\n\n"
+           "Options:\n"
+           "  --model-dir PATH             model directory (required)\n"
+           "  --dflash-dir PATH            DFlash2 drafter directory\n"
+           "  --no-dflash-draft-head       use the full vocabulary head for DFlash2\n"
+           "  --loop, --loop-dir PATH      loop directory\n"
+           "  --loop-depth N               loop depth in [1,8]\n"
+           "  --loop-cd-omega, --loopcd-omega F\n"
+           "                               loop CD omega in [0,2]\n"
+           "  --loop-cd-ref, --loopcd-ref first|prev\n"
+           "  --ctx N                      maximum context (default 16384, > 0)\n"
+           "  --prefill-chunk N            prefill chunk size (default 2048, > 0)\n"
+           "  --kv FORMAT                  k8v8 | k8v4 | k4v4 | bf16\n"
+           "  --dense-bf16                 use BF16 dense weights\n"
+           "  --no-mtp                     disable MTP\n"
+           "  --no-graphs                  disable CUDA graphs\n"
+           "  --read-threads N             safetensors read threads (default 8, > 0)\n"
+           "  -h, --help                   show this help\n";
+}
+
 struct CliArgs {
     std::filesystem::path model_dir;
     std::filesystem::path dflash_dir;
@@ -118,17 +162,22 @@ struct CliArgs {
     bool mtp        = true;
     bool graphs     = true;
     int read_threads = 8;
+    bool help        = false;
 };
 
 CliArgs parse_args(int argc, char** argv) {
     CliArgs args;
+    constexpr int kIntMax = std::numeric_limits<int>::max();
     for (int i = 1; i < argc; ++i) {
         std::string_view a = argv[i];
-        auto need = [&](const char* flag) -> std::string {
+        auto need = [&](const char* flag) -> const char* {
             if (i + 1 >= argc) throw std::invalid_argument(std::string("missing value for ") + flag);
             return argv[++i];
         };
-        if (a == "--model-dir") {
+        if (a == "-h" || a == "--help") {
+            args.help = true;
+            return args;
+        } else if (a == "--model-dir") {
             args.model_dir = need("--model-dir");
         } else if (a == "--dflash-dir") {
             args.dflash_dir = need("--dflash-dir");
@@ -137,18 +186,21 @@ CliArgs parse_args(int argc, char** argv) {
         } else if (a == "--loop" || a == "--loop-dir") {
             args.loop_dir = need(a == "--loop" ? "--loop" : "--loop-dir");
         } else if (a == "--loop-depth") {
-            args.loop_depth = std::stoi(need("--loop-depth"));
+            args.loop_depth = parse_int_in(need("--loop-depth"), "loop-depth", 1, 8);
         } else if (a == "--loop-cd-omega" || a == "--loopcd-omega") {
-            args.loop_cd_omega = std::stof(need("--loop-cd-omega"));
+            args.loop_cd_omega = parse_float_in(
+                need(a == "--loop-cd-omega" ? "--loop-cd-omega" : "--loopcd-omega"),
+                "loop-cd-omega", 0.0F, 2.0F);
         } else if (a == "--loop-cd-ref" || a == "--loopcd-ref") {
-            const std::string v = need("--loop-cd-ref");
+            const std::string v = need(a == "--loop-cd-ref" ? "--loop-cd-ref" : "--loopcd-ref");
             if (v == "first") args.loop_cd_ref_first = true;
             else if (v == "prev") args.loop_cd_ref_first = false;
             else throw std::invalid_argument("unknown --loop-cd-ref: " + v);
         } else if (a == "--ctx") {
-            args.max_context = std::stoi(need("--ctx"));
+            args.max_context = parse_int_in(need("--ctx"), "ctx", 1, kIntMax);
         } else if (a == "--prefill-chunk") {
-            args.prefill_chunk = std::stoi(need("--prefill-chunk"));
+            args.prefill_chunk =
+                parse_int_in(need("--prefill-chunk"), "prefill-chunk", 1, kIntMax);
         } else if (a == "--kv") {
             const std::string v = need("--kv");
             if (v == "k8v8") args.kv = qwengine::kernels::QsaKvFormat::K8V8;
@@ -163,7 +215,7 @@ CliArgs parse_args(int argc, char** argv) {
         } else if (a == "--no-graphs") {
             args.graphs = false;
         } else if (a == "--read-threads") {
-            args.read_threads = std::stoi(need("--read-threads"));
+            args.read_threads = parse_int_in(need("--read-threads"), "read-threads", 1, kIntMax);
         } else {
             throw std::invalid_argument("unknown option: " + std::string(a));
         }
@@ -1348,6 +1400,10 @@ int main(int argc, char** argv) {
         spdlog::set_default_logger(logger);
 
         const CliArgs args = parse_args(argc, argv);
+        if (args.help) {
+            std::cout << ablate_usage();
+            return 0;
+        }
         AblationWorker worker(args);
 
         std::cout << json({{"ready", true}}).dump() << '\n' << std::flush;

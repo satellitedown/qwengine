@@ -1,13 +1,24 @@
 #include "engine/session.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace qwengine;
@@ -15,11 +26,65 @@ using namespace qwengine::engine;
 
 namespace {
 
-void require(bool cond, const char* msg) {
-    if (!cond) {
-        std::fprintf(stderr, "FAIL: %s\n", msg);
-        std::exit(1);
+unsigned long current_process_id() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+// Per-process temp directory owned by this guard; failures throw and unwind through it.
+class TempDirGuard {
+public:
+    TempDirGuard() {
+        std::random_device rd;
+        const std::uint64_t rnd = (static_cast<std::uint64_t>(rd()) << 32) ^
+                                  static_cast<std::uint64_t>(rd());
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(rnd));
+        dir_ = fs::temp_directory_path() /
+               ("qwengine_test_kv_disk_cache_" + std::to_string(current_process_id()) + "_" + hex);
+        std::error_code ec;
+        fs::create_directories(dir_, ec);
+        if (ec) {
+            const std::string msg = "cannot create temp dir " + dir_.string() + ": " + ec.message();
+            fs::remove_all(dir_, ec);
+            throw std::runtime_error(msg);
+        }
     }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+    TempDirGuard(const TempDirGuard&)            = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+
+    const fs::path& path() const { return dir_; }
+
+private:
+    fs::path dir_;
+};
+
+void require(bool cond, const char* msg) {
+    if (!cond) throw std::runtime_error(msg);
+}
+
+// Mirrors static_assert(sizeof(DiskHeader) == 88) in src/engine/session.cpp; the test cannot
+// include DiskHeader directly.
+constexpr std::streamoff kDiskHeaderBytes = 88;
+
+void flip_byte_at(const fs::path& path, std::streamoff offset) {
+    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    require(static_cast<bool>(f), "open snapshot file for corruption test");
+    f.seekg(offset);
+    char b = 0;
+    f.read(&b, 1);
+    require(static_cast<bool>(f), "read snapshot byte for corruption test");
+    b ^= 0x55;
+    f.seekp(offset);
+    f.write(&b, 1);
+    require(static_cast<bool>(f), "write snapshot byte for corruption test");
 }
 
 SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_bytes = 16ULL << 20,
@@ -39,11 +104,10 @@ SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_by
 
 }  // namespace
 
-int main() {
-    const fs::path dir = fs::temp_directory_path() / "qwengine_test_kv_disk_cache";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
+int main()
+try {
+    TempDirGuard temp_dir;
+    const fs::path dir = temp_dir.path();
 
     // 0. Reuse rule. A snapshot at p holds the state after tokens [0, p): it serves a prompt whose
     //    first p tokens match (p <= lcp) and leaves at least one prompt token to feed
@@ -96,7 +160,8 @@ int main() {
         require(store.disk_entry_count() == 2, "two entries saved");
     }
 
-    // Drop a stale .tmp file and a truncated .qwkv file to test crash resilience.
+    // Drop a stale .tmp file, a truncated .qwkv file, and a recognizable v2 snapshot to test
+    // crash resilience and upgrade cleanup.
     {
         std::ofstream tmp(dir / "stale.qwkv.tmp.99", std::ios::binary);
         tmp << "partial";
@@ -105,6 +170,15 @@ int main() {
         std::ofstream bad(dir / "corrupt.qwkv", std::ios::binary);
         bad << "QWKVC001truncated";
     }
+    const fs::path v2_path = dir / "legacy_v2.qwkv";
+    {
+        std::array<char, 128> header{};
+        std::memcpy(header.data(), "QWKVC001", 8);
+        const std::uint32_t version = 2;
+        std::memcpy(header.data() + 8, &version, sizeof(version));
+        std::ofstream old(v2_path, std::ios::binary);
+        old.write(header.data(), static_cast<std::streamsize>(header.size()));
+    }
 
     // 2. Restart: reload into fresh SessionStore, verify deepest match, exact prompt hit, and payload.
     {
@@ -112,6 +186,7 @@ int main() {
         reloaded.enable_disk_cache(make_cfg(dir));
         require(reloaded.disk_entry_count() == 2, "reloaded 2 valid entries");
         require(!fs::exists(dir / "stale.qwkv.tmp.99"), "stale tmp removed on startup");
+        require(!fs::exists(v2_path), "obsolete v2 snapshot reclaimed on startup");
 
         // Exact prompt of length 601 (lcp=601 -> limit=600 -> hits pos=600).
         std::vector<std::int32_t> exact_601(tok_a.begin(), tok_a.begin() + 601);
@@ -174,13 +249,7 @@ int main() {
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() == ".qwkv" &&
                 entry.path().filename() != "corrupt.qwkv") {
-                std::fstream f(entry.path(), std::ios::binary | std::ios::in | std::ios::out);
-                f.seekp(80);  // flip a token byte right after DiskHeader (80 bytes)
-                char b = 0;
-                f.read(&b, 1);
-                b ^= 0x55;
-                f.seekp(80);
-                f.write(&b, 1);
+                flip_byte_at(entry.path(), kDiskHeaderBytes);  // first token byte after header
                 break;
             }
         }
@@ -189,11 +258,58 @@ int main() {
         require(checked.disk_entry_count() == 1, "corrupted token/CRC file rejected");
     }
 
-    // 5. LRU eviction under tight max_bytes cap.
+    // 5. Payload checksum detection: flip a payload byte while leaving the header, token prefix,
+    //    and header CRC intact. Startup accepts the entry, but load_disk_raw must reject it and
+    //    erase it.
+    const fs::path payload_dir = dir / "payload";
+    fs::create_directories(payload_dir);
+    {
+        std::vector<std::int32_t> toks(400, 321);
+        std::vector<std::uint8_t> pay(1024, 0x5Au);
+        {
+            SessionStore writer(4);
+            writer.enable_disk_cache(make_cfg(payload_dir));
+            require(writer.save_disk_raw(300, io::NgramHistory{7, 8}, toks, pay),
+                    "save payload corruption test entry");
+        }
+        fs::path entry_path;
+        for (const auto& entry : fs::directory_iterator(payload_dir)) {
+            if (entry.path().extension() == ".qwkv") {
+                entry_path = entry.path();
+                break;
+            }
+        }
+        require(!entry_path.empty(), "found payload corruption test file");
+        const std::streamoff token_bytes = static_cast<std::streamoff>(300 + 1) * 4;
+        flip_byte_at(entry_path, kDiskHeaderBytes + token_bytes);
+
+        SessionStore reader(4);
+        reader.enable_disk_cache(make_cfg(payload_dir));
+        require(reader.disk_entry_count() == 1, "payload-corrupted entry accepted at scan");
+        auto match = reader.find_best_disk(toks);
+        require(match.has_value() && match->position == 300,
+                "payload-corrupted entry matched by prefix");
+        std::int32_t pos = 0;
+        io::NgramHistory hist{};
+        std::vector<std::uint8_t> loaded;
+        require(!reader.load_disk_raw(match->id, pos, hist, loaded),
+                "load_disk_raw rejects payload checksum mismatch");
+        require(reader.disk_entry_count() == 0, "payload-corrupted entry erased");
+        require(reader.disk_bytes() == 0, "payload-corrupted bytes released");
+        require(!fs::exists(entry_path), "payload-corrupted file removed from disk");
+        require(!reader.find_best_disk(toks).has_value(),
+                "rejected payload leaves no stale disk match");
+        require(reader.save_disk_raw(300, io::NgramHistory{7, 8}, toks, pay),
+                "replacement snapshot can be saved after corruption discard");
+        require(reader.disk_entry_count() == 1 && reader.has_disk_prefix(toks, 300),
+                "replacement snapshot is indexed");
+    }
+
+    // 6. LRU eviction under tight max_bytes cap.
     const fs::path lru_dir = dir / "lru";
     fs::create_directories(lru_dir);
     {
-        // Each entry ~ 72 + 257*4 + 10000 = 11100 B; cap = 25000 B holds at most 2 entries.
+        // Each entry ~ 88 + 257*4 + 10000 = 11116 B; cap = 25000 B holds at most 2 entries.
         SessionStore lru(4);
         lru.enable_disk_cache(make_cfg(lru_dir, 25000));
         std::vector<std::uint8_t> pay(10000, 0x11u);
@@ -209,7 +325,7 @@ int main() {
         require(lru.find_best_disk(t2).has_value(), "newest entry kept");
     }
 
-    // 6. Multimodal disk KV persistence: image hash isolation + rope_delta restore.
+    // 7. Multimodal disk KV persistence: image hash isolation + rope_delta restore.
     const fs::path vis_dir = dir / "vision";
     fs::create_directories(vis_dir);
     {
@@ -246,7 +362,7 @@ int main() {
         }
     }
 
-    // 7. Parked RAM branch prompt-end checkpoint fallback + configurable max_branches (Issue #29).
+    // 8. Parked RAM branch prompt-end checkpoint fallback + configurable max_branches (Issue #29).
     {
         SessionStore store(4);
         require(store.max_branches() == 16, "default max_branches is 16");
@@ -302,8 +418,57 @@ int main() {
         require(m_t2.has_value() && m_t2->position == 420, "turn 2 matched at 420");
     }
 
-    fs::remove_all(dir, ec);
+    // 9. Two stores sharing one directory (separate processes): conflicting writers deduplicate
+    //    by directory scan and enforce the cap across all files for this fingerprint.
+    {
+        const fs::path shared_dir = dir / "shared";
+        fs::create_directories(shared_dir);
+        const auto dir_usage = [&](const fs::path& d) {
+            std::pair<std::size_t, std::uint64_t> usage{0, 0};
+            for (const auto& entry : fs::directory_iterator(d)) {
+                if (entry.path().extension() != ".qwkv") continue;
+                ++usage.first;
+                usage.second += entry.file_size();
+            }
+            return usage;
+        };
+        const auto cfg = make_cfg(shared_dir, 25000);
+        {
+            SessionStore a(4), b(4);
+            a.enable_disk_cache(cfg);
+            b.enable_disk_cache(cfg);
+            const std::vector<std::int32_t> toks(300, 4242);
+            const std::vector<std::uint8_t> pay(10000, 0x44u);
+            require(a.save_disk_raw(256, io::NgramHistory{1, 2}, toks, pay),
+                    "shared save A");
+            require(b.save_disk_raw(256, io::NgramHistory{1, 2}, toks, pay),
+                    "shared save B deduplicates against A");
+            const auto [files, bytes] = dir_usage(shared_dir);
+            require(files == 1, "concurrent writers publish one snapshot");
+            require(b.disk_entry_count() == 0 && b.disk_bytes() == 0,
+                    "cross-process duplicate adds no duplicate accounting");
+        }
+        {
+            SessionStore c(4), d(4);
+            c.enable_disk_cache(cfg);
+            d.enable_disk_cache(cfg);
+            for (int k = 0; k < 4; ++k) {
+                std::vector<std::int32_t> toks(300, 6000 + k * 10);
+                const std::vector<std::uint8_t> pay(10000, static_cast<std::uint8_t>(0x50 + k));
+                SessionStore& writer = (k % 2 == 0) ? c : d;
+                require(writer.save_disk_raw(256, io::NgramHistory{k, k + 1}, toks, pay),
+                        "shared directory save");
+                const auto [files, bytes] = dir_usage(shared_dir);
+                require(files >= 1 && bytes <= 25000,
+                        "shared directory cap enforced across stores");
+            }
+        }
+    }
+
     std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
-                "LRU, vision, branch checkpoint)\n");
+                "payload checksum, LRU, vision, branch checkpoint, shared dir)\n");
     return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: %s\n", e.what());
+    return 1;
 }

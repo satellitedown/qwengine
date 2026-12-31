@@ -125,7 +125,11 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     const double partial = rope.contains("partial_rotary_factor")
                                ? get<double>(rope, "partial_rotary_factor")
                                : get<double>(c, "partial_rotary_factor");
-    cfg.rotary_dim = static_cast<std::int32_t>(std::lround(partial * cfg.qsa_head_dim));
+    const double rope_dim = partial * static_cast<double>(cfg.qsa_head_dim);
+    if (!std::isfinite(rope_dim) || rope_dim < -1e9 || rope_dim > 1e9) {
+        fail("partial_rotary_factor is out of range");
+    }
+    cfg.rotary_dim = static_cast<std::int32_t>(std::lround(rope_dim));
     expect_f(cfg.rope_theta, kRopeTheta, "rope_theta");
     expect(cfg.rotary_dim, kQsaRotaryDim, "rotary dims");
 
@@ -152,6 +156,7 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
 
     const auto ple_ids = get<std::vector<std::int32_t>>(c, "ple_layer_ids");
     if (ple_ids.size() != 1) fail("exactly one PLE layer is supported");
+    if (ple_ids[0] <= 0) fail("ple_layer_ids entry must be positive");
     cfg.ple_layer = ple_ids[0] - 1;
     expect(cfg.ple_layer, kPleLayer, "ple layer (ple_layer_ids - 1)");
     cfg.ple_conv_taps = get<std::int32_t>(c, "ple_conv_kernel_size");

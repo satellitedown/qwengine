@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/math.h"
 #include "kernels/linear/fp8/fp8_a16_gemm_mma.cuh"
 #include "kernels/linear/fp8/fp8_a16_ksplit_mma.cuh"
@@ -134,9 +135,7 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     constexpr int row_tiles = Geometry::kOutputRows / Schedule::kBlockRows;
     static_assert(Schedule::kRowFast || row_tiles <= 65535);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        ensure_dynamic_smem(kernel, Schedule::kSharedBytes);
     }
     // The fast tile index is grid.x (no practical limit).
     const unsigned token_tiles = static_cast<unsigned>(div_up(call.tokens, Schedule::kBlockTokens));
@@ -269,9 +268,7 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
     const int row_tiles   = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles = div_up(call.tokens, Schedule::kBlockTokens);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        ensure_dynamic_smem(kernel, Schedule::kSharedBytes);
     }
     kernel<<<row_tiles * token_tiles, Schedule::kThreads, Schedule::kSharedBytes, call.stream>>>(
         call.a8.codes, call.a8.scales, call.codes, call.scales, call.tokens,

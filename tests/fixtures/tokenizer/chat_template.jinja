@@ -1,0 +1,13 @@
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
+{%- set thinking = enable_thinking if enable_thinking is defined and enable_thinking is not none else (effort != 'off') -%}
+<|im_start|>system
+Reasoning effort is set to {{ effort }}.<|im_end|>
+{% for message in messages %}<|im_start|>{{ message.role }}
+{% if message.content is string %}{{ message.content }}{% else %}{% for part in message.content %}{% if part.type == 'text' %}{{ part.text }}{% elif part.type == 'image_url' %}<|image_pad|>{% endif %}{% endfor %}{% endif %}<|im_end|>
+{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+{% if thinking %}<think>
+{% else %}<think>
+
+</think>
+
+{% endif %}{% endif %}

@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -267,35 +268,121 @@ void hash_file_into(std::uint64_t& h, const std::filesystem::path& path) {
     }
 }
 
-std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
-                                           const std::filesystem::path& dflash_dir,
-                                           const model::ModelRuntime& rt) {
+struct WeightFileMeta {
+    std::string name;
+    std::uint64_t size    = 0;
+    std::int64_t mtime_us = 0;
+    bool has_mtime        = false;
+};
+
+bool hash_weight_files_meta(std::uint64_t& h, const std::filesystem::path& dir,
+                            bool recursive) {
+    if (dir.empty()) return true;
+    bool scan_ok = true;
+    std::vector<WeightFileMeta> files;
+    const auto collect = [&](const std::filesystem::directory_entry& e) {
+        if (e.path().extension() != ".safetensors") return;
+        std::error_code ec;
+        const bool regular = e.is_regular_file(ec);
+        if (ec) {
+            scan_ok = false;
+            return;
+        }
+        if (!regular) return;
+        WeightFileMeta f;
+        if (recursive) {
+            f.name = std::filesystem::relative(e.path(), dir, ec).generic_string();
+            if (ec || f.name.empty()) {
+                ec.clear();
+                f.name = e.path().filename().string();
+            }
+        } else {
+            f.name = e.path().filename().string();
+        }
+        f.size = e.file_size(ec);
+        if (ec) {
+            scan_ok = false;
+            return;
+        }
+        const auto mtime = e.last_write_time(ec);
+        if (ec) {
+            scan_ok = false;
+            return;
+        }
+        f.mtime_us = static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(mtime.time_since_epoch())
+                .count());
+        f.has_mtime = true;
+        files.push_back(std::move(f));
+    };
+    std::error_code ec;
+    if (recursive) {
+        std::filesystem::recursive_directory_iterator it(dir, ec), end;
+        if (ec && ec != std::errc::no_such_file_or_directory &&
+            ec != std::errc::not_a_directory) {
+            return false;
+        }
+        while (!ec && it != end) {
+            collect(*it);
+            it.increment(ec);
+            if (ec) {
+                scan_ok = false;
+                break;
+            }
+        }
+    } else {
+        std::filesystem::directory_iterator it(dir, ec), end;
+        if (ec && ec != std::errc::no_such_file_or_directory &&
+            ec != std::errc::not_a_directory) {
+            return false;
+        }
+        while (!ec && it != end) {
+            collect(*it);
+            it.increment(ec);
+            if (ec) {
+                scan_ok = false;
+                break;
+            }
+        }
+    }
+    if (!scan_ok) {
+        spdlog::warn("weight metadata scan of {} was incomplete: {}", dir.string(),
+                     ec ? ec.message() : std::string("unreadable entry"));
+        return false;
+    }
+    std::sort(files.begin(), files.end(),
+              [](const WeightFileMeta& a, const WeightFileMeta& b) { return a.name < b.name; });
+    for (const WeightFileMeta& f : files) {
+        h = fnv1a_bytes(h, f.name.data(), f.name.size());
+        h = fnv1a_bytes(h, &f.size, sizeof(f.size));
+        const std::uint8_t has_mtime = f.has_mtime ? 1u : 0u;
+        h = fnv1a_bytes(h, &has_mtime, sizeof(has_mtime));
+        if (f.has_mtime) h = fnv1a_bytes(h, &f.mtime_us, sizeof(f.mtime_us));
+    }
+    return true;
+}
+
+bool compute_kv_cache_fingerprint(const EngineOptions& options,
+                                  const std::filesystem::path& dflash_dir,
+                                  const model::ModelRuntime& rt, std::uint64_t& out) {
     std::uint64_t h = 14695981039346656037ULL;
     const std::int32_t dims_tag[4] = {dims::kLayers, dims::kHidden, dims::kQsaLayers,
                                       dims::kGdnLayers};
     h = fnv1a_bytes(h, dims_tag, sizeof(dims_tag));
+    const std::uint8_t draft_head = options.dflash_use_draft_head ? 1u : 0u;
+    h = fnv1a_bytes(h, &draft_head, sizeof(draft_head));
     hash_file_into(h, options.model_dir / "config.json");
     if (std::filesystem::exists(options.model_dir / "model.safetensors.index.json")) {
         hash_file_into(h, options.model_dir / "model.safetensors.index.json");
-    } else {
-        std::error_code ec;
-        std::vector<std::pair<std::string, std::uint64_t>> shards;
-        for (const auto& e : std::filesystem::directory_iterator(options.model_dir, ec)) {
-            if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
-                shards.emplace_back(e.path().filename().string(), e.file_size(ec));
-            }
-        }
-        std::sort(shards.begin(), shards.end());
-        for (const auto& [name, sz] : shards) {
-            h = fnv1a_bytes(h, name.data(), name.size());
-            h = fnv1a_bytes(h, &sz, sizeof(sz));
-        }
     }
+    if (!hash_weight_files_meta(h, options.model_dir, /*recursive=*/false)) return false;
     if (!dflash_dir.empty()) {
         hash_file_into(h, dflash_dir / "config.json");
+        if (!hash_weight_files_meta(h, dflash_dir, /*recursive=*/true)) return false;
     }
     if (!options.loop_dir.empty() && rt.loop_weights().loaded()) {
         hash_file_into(h, options.loop_dir / "config.json");
+        if (!hash_weight_files_meta(h, options.loop_dir, /*recursive=*/true)) return false;
         const std::int32_t passes = rt.state().num_loop_passes();
         h = fnv1a_bytes(h, &passes, sizeof(passes));
         const float omega = options.loop_cd_omega.value_or(-1.0f);
@@ -305,7 +392,8 @@ std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
                                            : 0u;
         h = fnv1a_bytes(h, &ref_first, sizeof(ref_first));
     }
-    return h;
+    out = h;
+    return true;
 }
 
 }  // namespace
@@ -414,6 +502,9 @@ public:
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::shared_ptr<RequestState>> queue;
+    // Scratch copy of the queue's priorities for queue_insert_index/find_next_admittable_index,
+    // guarded by `mu` like `queue`. Reused by clear() so admission and enqueue do not allocate.
+    std::vector<RequestPriority> queued_priorities;
     bool stopping  = false;
     bool active    = false;
     bool available = false;
@@ -538,7 +629,7 @@ private:
                 ++active_norm;
             }
         }
-        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.clear();
         queued_priorities.reserve(queue.size());
         for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
         const auto pick = engine::find_next_admittable_index(
@@ -556,7 +647,7 @@ private:
     // a speculative round of up to `wmax` rows per request (BatchRunner::verify).
     void step_decode_batch_plain(std::span<ActiveRequest* const> members);
     void step_decode_batch_verify(std::span<ActiveRequest* const> members, int wmax);
-    void finish_active(ActiveRequest& ar);
+    void finish_active(ActiveRequest& ar, bool capture_snapshot = true);
     void fail_active(ActiveRequest& ar, std::exception_ptr error);
     void publish_stats();
 
@@ -785,7 +876,7 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         if (vram_held_) request->deadline = Clock::time_point::max();
-        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.clear();
         queued_priorities.reserve(queue.size());
         for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
         const std::size_t pos =
@@ -966,18 +1057,24 @@ void Engine::Impl::start_runtime() {
         engine::SessionStore::DiskCacheConfig dcfg;
         dcfg.dir         = disk_dir;
         dcfg.max_bytes   = options.kv_cache_max_bytes;
-        dcfg.fingerprint = compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{}, *rt_);
-        // Bit 7: FP8, bit 6: FP4 indexer block keys (different snapshot layouts).
-        dcfg.kv_format   = static_cast<std::uint8_t>(
-            static_cast<unsigned>(options.kv_cache) |
-            (options.idx_keys == IdxKeyStorage::FP8 ? 0x80u : 0u) |
-            (options.idx_keys == IdxKeyStorage::FP4 ? 0x40u : 0u));
-        dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
-        dcfg.mtp         = mtp ? 1u : 0u;
-        dcfg.dflash      = dflash ? 1u : 0u;
-        dcfg.loop_passes = rt_->state().num_loop_passes();
-        dcfg.max_context = static_cast<std::int32_t>(options.max_context);
-        sessions_->enable_disk_cache(dcfg);
+        std::uint64_t fingerprint = 0;
+        if (!compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{},
+                                          *rt_, fingerprint)) {
+            spdlog::warn("disk KV cache disabled: could not fingerprint the weight files");
+        } else {
+            dcfg.fingerprint = fingerprint;
+            // Bit 7: FP8, bit 6: FP4 indexer block keys (different snapshot layouts).
+            dcfg.kv_format   = static_cast<std::uint8_t>(
+                static_cast<unsigned>(options.kv_cache) |
+                (options.idx_keys == IdxKeyStorage::FP8 ? 0x80u : 0u) |
+                (options.idx_keys == IdxKeyStorage::FP4 ? 0x40u : 0u));
+            dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
+            dcfg.mtp         = mtp ? 1u : 0u;
+            dcfg.dflash      = dflash ? 1u : 0u;
+            dcfg.loop_passes = rt_->state().num_loop_passes();
+            dcfg.max_context = static_cast<std::int32_t>(options.max_context);
+            sessions_->enable_disk_cache(dcfg);
+        }
     }
 
     const auto& ws = rt_->weights().stats();
@@ -1129,6 +1226,9 @@ std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
     std::int32_t reused = 0;
     if (use_disk) {
         reused = sessions_->restore_disk(*rt_, disk_match->id, nullptr, &linear);
+        // A rejected snapshot is deleted by restore_disk; do not let its old position suppress
+        // capturing a replacement checkpoint for this prompt.
+        if (reused == 0 && out_disk_pos != nullptr) *out_disk_pos = 0;
     }
     if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
         reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position, nullptr,
@@ -1266,6 +1366,7 @@ void Engine::Impl::process(RequestState& rq) {
         rt_->bind_slot(chosen);
         runner_->bind_slot(chosen);
         bind_lookup(chosen);
+        lookup_.reset_context();
         auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
         sc.last_use    = ++slot_clock_;
         seq_           = std::move(sc.seq);
@@ -1353,10 +1454,11 @@ void Engine::Impl::process(RequestState& rq) {
     const auto feed = [&](std::span<const TokenId> tokens) {
         const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
         text::OutputDecision decision = session.preview_model(tokens, remaining, limit_reason);
-        publish(session.commit_preview());
+        text::PublishedOutput output  = session.commit_preview();
         generated.insert(generated.end(), tokens.begin(),
                          tokens.begin() + static_cast<std::ptrdiff_t>(decision.accepted_tokens));
         push_timing();
+        publish(std::move(output));
         return decision;
     };
 
@@ -1505,10 +1607,19 @@ void Engine::Impl::process(RequestState& rq) {
                 record_timed();
                 const auto control_span = session.pending_control_tokens();
                 const std::vector<TokenId> control(control_span.begin(), control_span.end());
+                if (control.empty()) {
+                    throw std::logic_error("ApplyTargetControl without pending control tokens");
+                }
                 std::vector<TokenId> forced{anchor};
                 forced.insert(forced.end(), control.begin(), control.end() - 1);
+                // The control span is applied atomically; if the KV capacity cannot hold all of it,
+                // terminate cleanly instead of emitting a truncated forced span.
+                if (rt_->position() + static_cast<std::int32_t>(forced.size()) > capacity) {
+                    decision = session.preview_terminal(FinishReason::ContextCapacity);
+                    publish(session.commit_preview());
+                    break;
+                }
                 for (const TokenId token : forced) {
-                    if (rt_->position() + 1 > capacity) break;
                     const model::StepResult r = runner_->step(token, {});
                     ++local_.decode_steps;
                     controller_->record_step(1, r.seconds, 0.0);
@@ -1516,9 +1627,10 @@ void Engine::Impl::process(RequestState& rq) {
                 seq_.insert(seq_.end(), control.begin(), control.end());
                 const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
                 decision             = session.preview_control(control, remaining);
-                publish(session.commit_preview());
+                text::PublishedOutput output = session.commit_preview();
                 generated.insert(generated.end(), control.begin(), control.end());
                 push_timing();
+                publish(std::move(output));
                 anchor        = control.back();
                 mtp_available = 0;
                 continue;
@@ -1792,10 +1904,11 @@ struct Engine::Impl::ActiveRequest {
     text::OutputDecision feed(std::span<const TokenId> tokens) {
         const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
         text::OutputDecision d = session->preview_model(tokens, remaining, limit_reason);
-        publish(session->commit_preview());
+        text::PublishedOutput output = session->commit_preview();
         generated.insert(generated.end(), tokens.begin(),
                          tokens.begin() + static_cast<std::ptrdiff_t>(d.accepted_tokens));
         push_timing();
+        publish(std::move(output));
         return d;
     }
 
@@ -1896,6 +2009,8 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     ar->slot    = chosen;
     active_engine_slot_ = chosen;
     active_linear_      = sc.linear.get();
+    bind_lookup(chosen);
+    lookup_.reset_context();
 
     std::int32_t reused   = 0;
     std::int32_t disk_pos = 0;
@@ -2228,7 +2343,7 @@ bool Engine::Impl::vram_gate(ActiveRequest& ar,
         runner_->bind_slot(ar.slot);
         ar.decision = ar.session->preview_terminal(FinishReason::Cancelled);
         ar.publish(ar.session->commit_preview());
-        finish_active(ar);
+        finish_active(ar, /*capture_snapshot=*/false);
         drop_spill(sc);
         sc.seq.clear();
         sc.seq_vision.clear();
@@ -2524,10 +2639,18 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
         ar.record_timed(ctrl);
         const auto control_span = ar.session->pending_control_tokens();
         const std::vector<TokenId> control(control_span.begin(), control_span.end());
+        if (control.empty()) {
+            throw std::logic_error("ApplyTargetControl without pending control tokens");
+        }
         std::vector<TokenId> forced{ar.anchor};
         forced.insert(forced.end(), control.begin(), control.end() - 1);
+        if (rt_->position() + static_cast<std::int32_t>(forced.size()) > ar.capacity) {
+            ar.decision = ar.session->preview_terminal(FinishReason::ContextCapacity);
+            ar.publish(ar.session->commit_preview());
+            finish_active(ar);
+            return true;
+        }
         for (const TokenId token : forced) {
-            if (rt_->position() + 1 > ar.capacity) break;
             const model::StepResult r = runner_->step(token, {});
             ++local_.decode_steps;
             local_.decode_seconds += r.seconds;
@@ -2536,9 +2659,10 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
         sc.seq.insert(sc.seq.end(), control.begin(), control.end());
         const auto remaining = static_cast<std::uint32_t>(ar.effective - ar.generated.size());
         ar.decision          = ar.session->preview_control(control, remaining);
-        ar.publish(ar.session->commit_preview());
+        text::PublishedOutput output = ar.session->commit_preview();
         ar.generated.insert(ar.generated.end(), control.begin(), control.end());
         ar.push_timing();
+        ar.publish(std::move(output));
         ar.anchor        = control.back();
         ar.mtp_available = 0;
         if (ar.decision.finished()) {
@@ -2983,14 +3107,19 @@ void Engine::Impl::fail_active(ActiveRequest& ar, std::exception_ptr error) {
     publish_stats();
 }
 
-void Engine::Impl::finish_active(ActiveRequest& ar) {
+void Engine::Impl::finish_active(ActiveRequest& ar, bool capture_snapshot) {
     auto& sc         = slot_ctx_[static_cast<std::size_t>(ar.slot)];
     RequestState& rq = *ar.rq;
     ar.record_timed(*controller_);
-    const auto t_end                          = Clock::now();
-    ar.result.timings.decode_seconds          = seconds_between(ar.t_decode, t_end);
-    ar.result.timings.generation_wall_seconds = seconds_between(ar.t_first, t_end);
-    sc.linear->take(*rt_);
+    const auto t_end = Clock::now();
+    // Only decode work has decode timing; a prefill cancelled before its first token has neither.
+    if (ar.phase == ActiveRequest::Phase::Decode && ar.t_decode != Clock::time_point{}) {
+        ar.result.timings.decode_seconds = seconds_between(ar.t_decode, t_end);
+    }
+    if (ar.t_first != Clock::time_point{}) {
+        ar.result.timings.generation_wall_seconds = seconds_between(ar.t_first, t_end);
+    }
+    if (capture_snapshot) sc.linear->take(*rt_);
     if (ar.lookup_enabled && !ar.generated.empty()) {
         lookup_.record_output(ar.generated);
     }
@@ -3069,7 +3198,7 @@ void Engine::Impl::run_concurrent() {
                         ++active_norm;
                     }
                 }
-                std::vector<RequestPriority> queued_priorities;
+                queued_priorities.clear();
                 queued_priorities.reserve(queue.size());
                 for (const auto& q : queue) {
                     queued_priorities.push_back(q->options.execution.priority);
@@ -3091,6 +3220,10 @@ void Engine::Impl::run_concurrent() {
                     const auto it = std::find(queue.begin(), queue.end(), next_rq);
                     if (it != queue.end()) queue.erase(it);
                 }
+                if (admission_rq_ == next_rq.get()) {
+                    admission_rq_   = nullptr;
+                    admission_slot_ = -1;
+                }
                 if (admission_logged_ == next_rq.get()) end_queue_hold();
                 spdlog::error("admission failed; the request is dropped");
                 next_rq->fail(std::current_exception());
@@ -3098,11 +3231,22 @@ void Engine::Impl::run_concurrent() {
                 continue;
             }
             if (!fits) break;
+            bool queued = false;
             {
                 std::lock_guard lock(mu);
                 const auto it = std::find(queue.begin(), queue.end(), next_rq);
-                if (it == queue.end()) continue;  // cancelled meanwhile
-                queue.erase(it);
+                if (it != queue.end()) {
+                    queue.erase(it);
+                    queued = true;
+                }
+            }
+            if (!queued) {  // cancelled meanwhile
+                if (admission_rq_ == next_rq.get()) {
+                    admission_rq_   = nullptr;
+                    admission_slot_ = -1;
+                }
+                if (admission_logged_ == next_rq.get()) end_queue_hold();
+                continue;
             }
             if (!prewarm_paused) {
                 rt_->ple_store().pause_prewarm();
@@ -3114,6 +3258,11 @@ void Engine::Impl::run_concurrent() {
                     sync_shared_active();
                 }
             } catch (...) {
+                if (admission_rq_ == next_rq.get()) {
+                    admission_rq_   = nullptr;
+                    admission_slot_ = -1;
+                }
+                if (admission_logged_ == next_rq.get()) end_queue_hold();
                 next_rq->fail(std::current_exception());
                 publish_stats();
             }
@@ -3129,9 +3278,12 @@ void Engine::Impl::run_concurrent() {
     const bool batching = batch_runner_ != nullptr;
     std::uint64_t round = 0;
     bool round_open     = false;
+    // Reused across rounds; holds pointers into active_list only for the duration of a round.
+    std::vector<ActiveRequest*> ready;
+    ready.reserve(max_act);
     const auto batch_round = [&]() -> bool {
         if (active_list.size() < 2) return false;
-        std::vector<ActiveRequest*> ready;
+        ready.clear();
         for (const auto& a : active_list) {
             if (!batch_ready(*a)) continue;
             bool go = false;
@@ -3192,6 +3344,8 @@ void Engine::Impl::run_concurrent() {
     std::size_t cursor       = 0;
     std::size_t inter_start  = 0;
     std::size_t inter_streak = 0;
+    std::vector<engine::ActiveTurnView> turn_views;
+    turn_views.reserve(max_act);
     for (;;) {
         if (!admit_waiting()) break;
         if (active_list.empty()) {
@@ -3206,8 +3360,7 @@ void Engine::Impl::run_concurrent() {
             cursor     = 0;
             round_open = false;
         }
-        std::vector<engine::ActiveTurnView> turn_views;
-        turn_views.reserve(active_list.size());
+        turn_views.clear();
         bool interactive_active = false;
         bool any_decoding       = false;
         for (const auto& a : active_list) {

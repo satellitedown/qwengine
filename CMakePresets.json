@@ -48,6 +48,14 @@
       }
     },
     {
+      "name": "dev-sm89",
+      "displayName": "Release binaries, tests and benchmarks for Ada sm_89 (RTX 4090)",
+      "inherits": "release-sm89",
+      "cacheVariables": {
+        "QWENGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
       "name": "install",
       "displayName": "Installer build using private CUDA toolkit in .cuda-toolkit/ with relative RPATH",
       "inherits": "release",
@@ -62,11 +70,11 @@
     {
       "name": "spark",
       "displayName": "DGX Spark (GB10 sm_121a) using system CUDA toolkit",
+      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "121a",
-        "CMAKE_CUDA_COMPILER": "/usr/local/cuda/bin/nvcc",
         "QWENGINE_BUILD_TESTS": "OFF",
         "QWENGINE_BUILD_BENCH": "ON"
       }
@@ -86,6 +94,7 @@
     { "name": "release-sm86", "configurePreset": "release-sm86" },
     { "name": "dev-sm86", "configurePreset": "dev-sm86" },
     { "name": "release-sm89", "configurePreset": "release-sm89" },
+    { "name": "dev-sm89", "configurePreset": "dev-sm89" },
     { "name": "install", "configurePreset": "install" },
     { "name": "spark", "configurePreset": "spark" },
     { "name": "spark-dev", "configurePreset": "spark-dev" }
@@ -99,6 +108,11 @@
     {
       "name": "dev-sm86",
       "configurePreset": "dev-sm86",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "dev-sm89",
+      "configurePreset": "dev-sm89",
       "output": { "outputOnFailure": true }
     },
     {

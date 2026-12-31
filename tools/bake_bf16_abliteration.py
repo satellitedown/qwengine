@@ -39,6 +39,8 @@ def main():
     t0 = time.time()
     src = Path(args.src)
     dst = Path(args.dst)
+    if src.resolve() == dst.resolve():
+        ap.error("--src and --dst must be different directories; refusing to overwrite the source checkpoint.")
     dst.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device)
 
@@ -73,7 +75,7 @@ def main():
     print(f"BF16 baking on {dev}: {len(edits)} tensors across {len(dirty_shards)}/{len(all_shards)} shards", flush=True)
 
     for p in sorted(src.iterdir()):
-        if p.name.endswith(".safetensors") or p.name == ".cache":
+        if p.name.endswith(".safetensors") or p.name in (".cache", ".qwengine-download.lock"):
             continue
         out_p = dst / p.name
         if p.is_dir():

@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <stdexcept>
+#include <utility>
 
 namespace qwengine::text::unicode_internal {
 namespace {
@@ -16,7 +17,7 @@ bool is_ascii_whitespace(std::int32_t codepoint) noexcept {
 
 } // namespace
 
-std::string normalize_nfc(std::string_view text) {
+std::optional<std::string> normalize_nfc_if_needed(std::string_view text) {
     // Every byte below 0x80 is a starter with combining class zero and takes part in no canonical
     // composition, so pure ASCII is already in NFC and utf8proc has nothing to do with it. The
     // scan is one pass the compiler vectorises against utf8proc's decode, map and recompose.
@@ -27,7 +28,7 @@ std::string normalize_nfc(std::string_view text) {
             break;
         }
     }
-    if (ascii_only) { return std::string(text); }
+    if (ascii_only) { return std::nullopt; }
 
     utf8proc_uint8_t* mapped = nullptr;
     const utf8proc_ssize_t result =
@@ -41,6 +42,12 @@ std::string normalize_nfc(std::string_view text) {
     std::string normalized(reinterpret_cast<const char*>(mapped), static_cast<std::size_t>(result));
     std::free(mapped);
     return normalized;
+}
+
+std::string normalize_nfc(std::string_view text) {
+    std::optional<std::string> normalized = normalize_nfc_if_needed(text);
+    if (normalized.has_value()) { return std::move(*normalized); }
+    return std::string(text);
 }
 
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,

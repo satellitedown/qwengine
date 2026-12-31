@@ -150,7 +150,9 @@ void parse_messages(const Json& body, const RequestLimits& limits, GenerationReq
                     } else if (type == "text") {
                         add_text_part(user, str_field(block, "text"));
                     } else if (type == "image") {
-                        if (!add_image_part(user, block)) {
+                        if (!limits.image_input) {
+                            add_text_part(user, "[image omitted: this server reads text only]");
+                        } else if (!add_image_part(user, block)) {
                             const bool has_source =
                                 block.contains("source") && block.at("source").is_object();
                             add_text_part(user, has_source
@@ -186,6 +188,8 @@ void parse_messages(const Json& body, const RequestLimits& limits, GenerationReq
                         assistant.tool_calls.push_back(std::move(call));
                     }
                 }
+            } else if (!content.is_null()) {
+                bad_request("assistant content must be a string or an array of blocks", "messages");
             }
             out.messages.push_back(std::move(assistant));
         } else {
@@ -234,14 +238,12 @@ void parse_thinking(const Json& body, GenerationRequest& out) {
             out.enable_thinking = false;
         } else if (type == "enabled" || type == "adaptive") {
             out.enable_thinking = true;
-            if (t.contains("budget_tokens") && t.at("budget_tokens").is_number_unsigned()) {
-                const auto raw      = t.at("budget_tokens").get<std::uint64_t>();
-                if (raw == 0) {
+            if (const std::optional<int> budget = optional_int(t, "budget_tokens")) {
+                if (*budget < 1) {
                     bad_request("thinking.budget_tokens must be a positive integer",
                                 "thinking.budget_tokens");
                 }
-                out.thinking_budget = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(raw, std::numeric_limits<std::uint32_t>::max()));
+                out.thinking_budget = static_cast<std::uint32_t>(*budget);
             }
         }
     }
@@ -292,12 +294,18 @@ void parse_sampling(const Json& body, GenerationRequest& out) {
 
 // First complete JSON object/array in `text` (the model may wrap it in prose or a code fence).
 std::string extract_json(const std::string& text) {
+    // An unbalanced brace-heavy generation would otherwise make every start rescan to the end.
+    // Bound total inspection work; returning the untouched text is the same fallback as no
+    // complete JSON candidate.
+    std::size_t budget = std::size_t{1} << 20;
     for (std::size_t start = 0; start < text.size(); ++start) {
         if (text[start] != '{' && text[start] != '[') { continue; }
         int depth      = 0;
         bool in_string = false;
         bool escaped   = false;
         for (std::size_t i = start; i < text.size(); ++i) {
+            if (budget == 0) { return text; }
+            --budget;
             const char c = text[i];
             if (in_string) {
                 if (escaped) { escaped = false; }
@@ -408,7 +416,8 @@ std::string make_anthropic_error_body(const ApiError& error) {
     else if (error.status == 503) { type = "overloaded_error"; }
     else if (error.status >= 500) { type = "api_error"; }
     else { type = "invalid_request_error"; }
-    return nlohmann::json{{"type", "error"}, {"error", {{"type", type}, {"message", error.message}}}}.dump();
+    return nlohmann::json{{"type", "error"}, {"error", {{"type", type}, {"message", error.message}}}}
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string make_anthropic_message_response(const std::string& id, const std::string& model,

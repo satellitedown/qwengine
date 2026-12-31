@@ -18,10 +18,10 @@ endif()
 
 # Repository-pinned header dependencies. No configure-time downloads.
 add_library(qwengine::json INTERFACE IMPORTED GLOBAL)
-target_include_directories(qwengine::json INTERFACE ${PROJECT_SOURCE_DIR}/third_party)
+target_include_directories(qwengine::json SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party)
 
 add_library(qwengine::httplib INTERFACE IMPORTED GLOBAL)
-target_include_directories(qwengine::httplib INTERFACE
+target_include_directories(qwengine::httplib SYSTEM INTERFACE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
 
 add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)
@@ -31,7 +31,8 @@ add_subdirectory(third_party/spdlog EXCLUDE_FROM_ALL)
 function(qwengine_internal_includes target)
   target_include_directories(${target} PRIVATE
     ${PROJECT_SOURCE_DIR}/include
-    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src)
+  target_include_directories(${target} SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/third_party)
 endfunction()
 
@@ -49,3 +50,13 @@ if(MSVC)
 else()
   set(QWENGINE_ORACLE_FLAGS -fno-fast-math -ffp-contract=off)
 endif()
+
+# Apply the CPU-oracle floating-point flags to host code in a test target. nvcc forwards them to
+# the host compiler through -Xcompiler so CPU reference math in .cu tests matches too.
+function(qwengine_oracle_target target)
+  string(JOIN " " _qw_oracle_cxx ${QWENGINE_ORACLE_FLAGS})
+  string(JOIN "," _qw_oracle_host ${QWENGINE_ORACLE_FLAGS})
+  target_compile_options(${target} PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:${_qw_oracle_cxx}>"
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_qw_oracle_host}>)
+endfunction()

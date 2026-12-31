@@ -28,6 +28,41 @@ void require(bool cond, const char* msg) {
     }
 }
 
+std::filesystem::path fixture_root() {
+#ifdef QWENGINE_TEST_FIXTURES_DIR
+    {
+        const std::filesystem::path configured = QWENGINE_TEST_FIXTURES_DIR;
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+#endif
+    if (const char* env = std::getenv("QWENGINE_TEST_FIXTURES_DIR");
+        env != nullptr && env[0] != '\0') {
+        const std::filesystem::path configured(env);
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+    std::error_code ec;
+    const std::filesystem::path beside_source =
+        std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    if (std::filesystem::is_directory(beside_source, ec)) return beside_source;
+    std::filesystem::path dir = std::filesystem::current_path(ec);
+    while (!ec && !dir.empty()) {
+        if (std::filesystem::is_directory(dir / "tests" / "fixtures", ec)) {
+            return dir / "tests" / "fixtures";
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = parent;
+    }
+    require(false, "test fixtures directory not found (set QWENGINE_TEST_FIXTURES_DIR)");
+    return {};
+}
+
+std::filesystem::path fixture_path(const std::filesystem::path& relative) {
+    return fixture_root() / relative;
+}
+
 void test_tool_call_parser_unclosed_recovery() {
     const std::vector<std::string> tools{
         R"({"type":"function","function":{"name":"grep","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"include":{"type":"string"}},"required":["pattern"]}}})",
@@ -373,16 +408,10 @@ void test_tool_call_parser_unclosed_recovery() {
     std::cout << "  tool-call parser unclosed recovery ok\n";
 }
 
-void test_qwen4_output_session_truncation_if_present() {
-    const char* env_tok_dir = std::getenv("QWENGINE_TEST_TOKENIZER_DIR");
-    const std::filesystem::path tok_dir =
-        (env_tok_dir != nullptr && env_tok_dir[0] != '\0')
-            ? std::filesystem::path(env_tok_dir)
-            : std::filesystem::path("/mnt/data/qwen4/nvfp4/tokenizer-compat");
-    if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
-        std::cout << "  qwen4 output-session truncation skipped (model dir not present)\n";
-        return;
-    }
+void test_qwen4_output_session_truncation() {
+    const std::filesystem::path tok_dir = fixture_path("tokenizer");
+    require(std::filesystem::exists(tok_dir / "tokenizer.json"),
+            "checked-in tokenizer fixture is present");
     auto fe = text::Frontend::load(tok_dir, text::FrontendOptions{{}, 8192});
 
     PromptInput in_plan;
@@ -598,7 +627,7 @@ void test_qwen4_output_session_truncation_if_present() {
 int main() {
     std::cout << "[test_tool_call_recovery]\n";
     test_tool_call_parser_unclosed_recovery();
-    test_qwen4_output_session_truncation_if_present();
+    test_qwen4_output_session_truncation();
     std::cout << "PASS\n";
     return 0;
 }

@@ -3,6 +3,7 @@
 #include "kernels/qsa/qsa.h"
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/mma.cuh"
@@ -24,7 +25,6 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 
 namespace qwengine::kernels {
@@ -2052,8 +2052,6 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     }
 }
 
-std::once_flag g_attention_attributes_once;
-
 template <QsaKvFormat Format>
 void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
             const int32_t* positions, const int32_t* selected, const int32_t* counts,
@@ -2187,7 +2185,7 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, int32_t first_pos) {
     if (tokens <= 0) return;
-    std::call_once(g_attention_attributes_once, [] {
+    {
         const void* kernels[] = {
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false>),
@@ -2202,19 +2200,16 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
             // Dead (every pair format fits 48 KB), but kept: removing it changes the order in
             // which the pair kernels are instantiated, and with it the K8V8 kernel's SASS.
             if constexpr (PairSharedLayout::bytes > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(qsa_attention_pair_kernel<QsaKvFormat::K8V4>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                PairSharedLayout::bytes));
-                CUDA_CHECK(cudaFuncSetAttribute(qsa_attention_pair_kernel<QsaKvFormat::K4V4>,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                PairSharedLayout::bytes));
+                ensure_dynamic_smem(qsa_attention_pair_kernel<QsaKvFormat::K8V4>,
+                                    PairSharedLayout::bytes);
+                ensure_dynamic_smem(qsa_attention_pair_kernel<QsaKvFormat::K4V4>,
+                                    PairSharedLayout::bytes);
             }
         }
         for (const void* kernel : kernels) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            SharedLayout::bytes));
+            ensure_dynamic_smem(kernel, SharedLayout::bytes);
         }
-    });
+    }
     const int32_t splits = qsa_attention_splits(tokens);
     float* part_o  = nullptr;
     float* part_ml = nullptr;
@@ -2568,8 +2563,6 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     }
 }
 
-std::once_flag g_attention_batched_attributes_once;
-
 template <QsaKvFormat Format>
 void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, int32_t W,
                     const __nv_bfloat16* q, const __nv_bfloat16* qkv, const int32_t* selected,
@@ -2606,7 +2599,7 @@ void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const B
         throw std::invalid_argument(
             "qsa_attention_batched: need views, seqs, 1 <= B <= 65535, 1 <= W <= kMaxBatchWidth");
     }
-    std::call_once(g_attention_batched_attributes_once, [] {
+    {
         const void* kernels[] = {
             reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V4>),
             reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V8>),
@@ -2614,10 +2607,9 @@ void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const B
             reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::BF16>),
         };
         for (const void* kernel : kernels) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            SharedLayout::bytes));
+            ensure_dynamic_smem(kernel, SharedLayout::bytes);
         }
-    });
+    }
     // The single-sequence split count for W tokens (> 1 on any GPU with >= 2*W SMs); the split
     // path is used even if it is 1, which is then no longer bit-exact to 2.1's unsplit kernels.
     const int32_t splits = qsa_attention_splits(W);

@@ -9,9 +9,11 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace qwengine::serve {
@@ -30,13 +32,64 @@ void write_route_error(const httplib::Request& req, httplib::Response& res, cons
     }
 }
 
-void write_internal_error(const httplib::Request& req, httplib::Response& res,
-                          const std::string& message) {
+void write_internal_error(const httplib::Request& req, httplib::Response& res) {
     ApiError error;
     error.status  = 500;
     error.type    = "internal_error";
-    error.message = message;
+    error.message = "internal server error";
     write_route_error(req, res, error);
+}
+
+// Invalid percent-decoded path bytes cannot be serialized into a JSON error body.
+std::string sanitize_utf8(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    std::size_t index = 0;
+    while (index < input.size()) {
+        const auto lead = static_cast<unsigned char>(input[index]);
+        if (lead < 0x80) {
+            out.push_back(static_cast<char>(lead));
+            ++index;
+            continue;
+        }
+        std::size_t length = 0;
+        std::uint32_t codepoint = 0;
+        if ((lead & 0xE0) == 0xC0) {
+            length    = 2;
+            codepoint = lead & 0x1F;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length    = 3;
+            codepoint = lead & 0x0F;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length    = 4;
+            codepoint = lead & 0x07;
+        }
+        bool valid = length != 0 && index + length <= input.size();
+        if (valid) {
+            for (std::size_t offset = 1; offset < length; ++offset) {
+                const auto continuation = static_cast<unsigned char>(input[index + offset]);
+                if ((continuation & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                codepoint = (codepoint << 6) | (continuation & 0x3F);
+            }
+        }
+        if (valid) {
+            valid = !((length == 2 && codepoint < 0x80) ||
+                      (length == 3 && codepoint < 0x800) ||
+                      (length == 4 && codepoint < 0x10000) || codepoint > 0x10FFFF ||
+                      (codepoint >= 0xD800 && codepoint <= 0xDFFF));
+        }
+        if (valid) {
+            out.append(input.substr(index, length));
+            index += length;
+        } else {
+            out.push_back('?');
+            ++index;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -178,10 +231,10 @@ void HttpServer::register_routes() {
                 write_route_error(req, res, e.error());
             } catch (const std::exception& e) {
                 logger_->error("{} {}: {}", req.method, req.path, e.what());
-                write_internal_error(req, res, e.what());
+                write_internal_error(req, res);
             } catch (...) {
                 logger_->error("{} {}: unknown error", req.method, req.path);
-                write_internal_error(req, res, "unknown error");
+                write_internal_error(req, res);
             }
         });
 
@@ -229,7 +282,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         error.status  = 404;
         error.type    = "invalid_request_error";
         error.code    = "model_not_found";
-        error.message = "model '" + id + "' not found";
+        error.message = "model '" + sanitize_utf8(id) + "' not found";
         write_openai_error(res, error);
         return;
     }

@@ -18,11 +18,15 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -376,6 +380,46 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
               << std::setprecision(1) << (1e6 / total) << " steps/s)\n";
 }
 
+int parse_int_in(const char* text, const char* label, int lo, int hi) {
+    char* end        = nullptr;
+    errno            = 0;
+    const long value = std::strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || value < lo || value > hi) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<int>(value);
+}
+
+float parse_float_in(const char* text, const char* label, float lo, float hi) {
+    char* end          = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(value) || value < lo || value > hi) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return static_cast<float>(value);
+}
+
+std::string profile_usage() {
+    return "Usage: qwengine-profile --model-dir PATH [options]\n\n"
+           "Layer-by-layer CUDA event micro-profiler for Qwen4-35B-A3B decode/verify steps.\n\n"
+           "Options:\n"
+           "  --model-dir PATH          NVFP4 model directory (default /mnt/data/qwen4/nvfp4)\n"
+           "  --dflash-dir PATH         DFlash2 drafter directory\n"
+           "  --dflash-draft-head       use the draft head for DFlash2\n"
+           "  --dflash-full-head        use the full vocabulary head for DFlash2\n"
+           "  --loop, --loop-dir PATH   loop directory\n"
+           "  --loop-depth N            loop depth in [1,8]\n"
+           "  --loop-cd-omega, --loopcd-omega F\n"
+           "                            loop CD omega in [0,2]\n"
+           "  --pos N                   prefill tokens before profiling (default 256, > 0)\n"
+           "  --ctx N                   maximum context (default 16384, > 0)\n"
+           "  --T N                     profile step width (0 = default, 1 = decode)\n"
+           "  --kv FORMAT               k8v8 | k8v4 | k4v4 | bf16\n"
+           "  --iters N                 timing iterations (default 10, > 0)\n"
+           "  --no-mtp                  disable MTP\n"
+           "  -h, --help                show this help\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -390,34 +434,63 @@ int main(int argc, char** argv) {
         int32_t ctx_pos = 256;
         int32_t profile_T = 0;
         int iters = 10;
+        constexpr int kIntMax = std::numeric_limits<int>::max();
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
-            if (a == "--model-dir" && i + 1 < argc) opt.model_dir = argv[++i];
-            else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
-            else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
-            else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
-            else if ((a == "--loop" || a == "--loop-dir") && i + 1 < argc) opt.loop_dir = argv[++i];
-            else if (a == "--loop-depth" && i + 1 < argc) opt.loop_depth = std::stoi(argv[++i]);
-            else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
-                opt.loop_cd_omega = std::stof(argv[++i]);
-            else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
-            else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
-            else if (a == "--T" && i + 1 < argc) profile_T = std::stoi(argv[++i]);
-            else if (a == "--kv" && i + 1 < argc) {
-                std::string_view v = argv[++i];
+            auto need = [&](const char* flag) -> const char* {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument(std::string("missing value for ") + flag);
+                }
+                return argv[++i];
+            };
+            if (a == "-h" || a == "--help") {
+                std::cout << profile_usage();
+                return 0;
+            } else if (a == "--model-dir") {
+                opt.model_dir = need("--model-dir");
+            } else if (a == "--dflash-dir") {
+                opt.dflash_dir = need("--dflash-dir");
+            } else if (a == "--dflash-draft-head") {
+                opt.dflash_use_draft_head = true;
+            } else if (a == "--dflash-full-head") {
+                opt.dflash_use_draft_head = false;
+            } else if (a == "--loop" || a == "--loop-dir") {
+                opt.loop_dir = need(a == "--loop" ? "--loop" : "--loop-dir");
+            } else if (a == "--loop-depth") {
+                opt.loop_depth = parse_int_in(need("--loop-depth"), "loop-depth", 1, 8);
+            } else if (a == "--loop-cd-omega" || a == "--loopcd-omega") {
+                opt.loop_cd_omega = parse_float_in(
+                    need(a == "--loop-cd-omega" ? "--loop-cd-omega" : "--loopcd-omega"),
+                    "loop-cd-omega", 0.0F, 2.0F);
+            } else if (a == "--pos") {
+                ctx_pos = parse_int_in(need("--pos"), "pos", 1, kIntMax);
+            } else if (a == "--ctx") {
+                opt.max_context = parse_int_in(need("--ctx"), "ctx", 1, kIntMax);
+            } else if (a == "--T") {
+                profile_T = parse_int_in(need("--T"), "T", 0, kIntMax);
+            } else if (a == "--kv") {
+                std::string_view v = need("--kv");
                 if (v == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
                 else if (v == "k8v4") opt.kv = k::QsaKvFormat::K8V4;
                 else if (v == "k4v4") opt.kv = k::QsaKvFormat::K4V4;
                 else if (v == "bf16") opt.kv = k::QsaKvFormat::BF16;
                 else throw std::invalid_argument("unknown --kv: " + std::string(v));
+            } else if (a == "--iters") {
+                iters = parse_int_in(need("--iters"), "iters", 1, kIntMax);
+            } else if (a == "--no-mtp") {
+                opt.mtp = false;
+            } else {
+                throw std::invalid_argument("unknown arg: " + std::string(a));
             }
-            else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
-            else if (a == "--no-mtp") opt.mtp = false;
-            else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
-        if (ctx_pos + 2048 > opt.max_context) {
-            opt.max_context = ((ctx_pos + 2048 + 4095) / 4096) * 4096;
+        const long long needed_ctx = static_cast<long long>(ctx_pos) + 2048;
+        if (needed_ctx > opt.max_context) {
+            const long long rounded = ((needed_ctx + 4095) / 4096) * 4096;
+            if (rounded > kIntMax) {
+                throw std::invalid_argument("--pos / --ctx is too large");
+            }
+            opt.max_context = static_cast<int>(rounded);
         }
         ModelRuntime rt(opt);
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());

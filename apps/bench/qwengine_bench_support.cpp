@@ -9,6 +9,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -176,9 +177,10 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--sample") {
             options.sample = true;
         } else if (arg == "--temperature") {
-            options.temperature = std::stof(value("--temperature"));
+            options.temperature =
+                serve::parse_float_in(value("--temperature"), "temperature", 0.0F, 2.0F);
         } else if (arg == "--top-p") {
-            options.top_p = std::stof(value("--top-p"));
+            options.top_p = serve::parse_float_in(value("--top-p"), "top-p", 0.0F, 1.0F);
         } else if (arg == "--corpus") {
             options.corpus_path = value("--corpus");
         } else if (arg == "--corpus-root") {
@@ -290,10 +292,24 @@ build_text_corpus(const std::filesystem::path& root,
     std::string text;
     for (const auto& path : files) {
         std::ifstream file(path, std::ios::binary);
+        if (!file) {
+            std::cerr << "qwengine-bench: skipping unreadable corpus file: " << path.string()
+                      << '\n';
+            continue;
+        }
         std::ostringstream bytes;
         bytes << file.rdbuf();
+        if (file.bad()) {
+            std::cerr << "qwengine-bench: skipping failed read of corpus file: " << path.string()
+                      << '\n';
+            continue;
+        }
         if (!text.empty()) text += "\n\n";
         text += bytes.str();
+    }
+    if (text.empty()) {
+        throw std::invalid_argument("no readable README.md or docs/*.md under corpus root " +
+                                    root.string());
     }
     const std::vector<TokenId> once = tokenize(text);
     if (once.empty()) throw std::invalid_argument("corpus text tokenized to nothing");

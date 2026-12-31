@@ -17,12 +17,12 @@
 #include "kernels/gdn/recurrent.cuh"
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/mma.cuh"
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -696,8 +696,6 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
-std::once_flag g_scan_attr_once;
-
 } // namespace
 
 std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens) {
@@ -729,13 +727,9 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
         ws.ekd   = static_cast<float*>(layout.ekd.bind(workspace, workspace_bytes));
         ws.dlast = static_cast<float*>(layout.dlast.bind(workspace, workspace_bytes));
 
-        std::call_once(g_scan_attr_once, [] {
-            if constexpr (ScanSmem::kTotalBytes > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                ScanSmem::kTotalBytes));
-            }
-        });
+        if constexpr (ScanSmem::kTotalBytes > 48 * 1024) {
+            ensure_dynamic_smem(chunk_scan_kernel, ScanSmem::kTotalBytes);
+        }
 
         const float* cur_state = state_in;
         for (std::int32_t off = 0; off < full; off += kStripeTokens) {

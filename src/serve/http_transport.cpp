@@ -2,6 +2,7 @@
 // See NOTICE.
 #include "serve/http_transport.h"
 
+#include "serve/anthropic_messages.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -15,6 +16,10 @@
 
 namespace qwengine::serve {
 namespace {
+
+bool is_anthropic_path(const std::string& path) {
+    return path == "/v1/messages" || path.rfind("/v1/messages/", 0) == 0;
+}
 
 #if defined(__linux__)
 constexpr int kKeepAliveIdleSeconds                = 10;
@@ -135,7 +140,12 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(std::size_t max_re
     error.code    = "request_too_large";
     error.message = "request body exceeds the configured payload limit of " +
                     std::to_string(max_request_bytes) + " bytes";
-    write_openai_error(response, error);
+    if (is_anthropic_path(request.path)) {
+        response.status = error.status;
+        response.set_content(make_anthropic_error_body(error), "application/json");
+    } else {
+        write_openai_error(response, error);
+    }
     return httplib::Server::HandlerResponse::Handled;
 }
 

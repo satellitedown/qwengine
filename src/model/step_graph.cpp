@@ -235,10 +235,11 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool
     const MtpWeights& m = rt_.weights().mtp();
     if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
     StepIo bio;
-    bio.T         = T;
-    bio.tokens    = scratch_->alignment_ids;
-    bio.positions = in_dev_->positions;
-    bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.T              = T;
+    bio.tokens         = scratch_->alignment_ids;
+    bio.positions      = in_dev_->positions;
+    bio.pass           = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.rope_delta_dev = &in_dev_->rope_delta;
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
@@ -256,10 +257,11 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool
     }
     for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
         StepIo aio;
-        aio.T         = 1;
-        aio.tokens    = &scratch_->ar_token[i];
-        aio.positions = &scratch_->ar_positions[i];
-        aio.pass      = Pass::Decode;
+        aio.T              = 1;
+        aio.tokens         = &scratch_->ar_token[i];
+        aio.positions      = &scratch_->ar_positions[i];
+        aio.pass           = Pass::Decode;
+        aio.rope_delta_dev = &in_dev_->rope_delta;
         fwd.mtp_layer(x_ar_, aio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
         const bool need_hidden = (i + 2 < kMtpDrafts);
@@ -277,10 +279,11 @@ void StepRunner::enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0
     const MtpWeights& m = rt_.weights().mtp();
     step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
     StepIo bio;
-    bio.T         = T;
-    bio.tokens    = scratch_->alignment_ids;
-    bio.positions = in_dev_->positions;
-    bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.T              = T;
+    bio.tokens         = scratch_->alignment_ids;
+    bio.positions      = in_dev_->positions;
+    bio.pass           = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.rope_delta_dev = &in_dev_->rope_delta;
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
@@ -513,6 +516,7 @@ StepResult StepRunner::first_token(int32_t length) {
     in_host_->positions[0] = rt_.position() - 1;
     in_host_->length       = length;
     in_host_->seq          = rt_.next_seq();
+    in_host_->rope_delta   = rt_.rope_delta();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     const float* x_last = ws.X + std::size_t(rows - 1) * dims::kStreamHidden;
     fwd.final_mixer(rt_.weights().mixer(), x_last, 1, ws.mix, s);

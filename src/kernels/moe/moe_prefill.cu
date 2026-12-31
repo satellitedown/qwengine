@@ -7,8 +7,10 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
+#include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
@@ -22,7 +24,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 
 namespace qwengine::kernels {
 namespace {
@@ -31,45 +32,6 @@ constexpr int kHidden  = dims::kHidden;       // 2048
 constexpr int kInter   = dims::kExpertInter;  // 512
 constexpr int kExperts = dims::kExperts;      // 256
 constexpr int kTopK    = dims::kTopK;         // 8
-
-__device__ __forceinline__ unsigned smem_addr(const void* ptr) {
-    return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-}
-
-__device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3,
-                                            unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(addr));
-}
-
-__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
-                                         unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
-                                           int src_bytes = 16) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
-}
-
-__device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
-                 :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src));
-}
-
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
-
-template <int Groups>
-__device__ __forceinline__ void cp_wait() {
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
-}
 
 __device__ __forceinline__ float bf_lo(std::uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float bf_hi(std::uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
@@ -91,11 +53,11 @@ __device__ __forceinline__ int swz(int row, int chunk) {
     return row * (Chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
-int moe_tile_rows(int T) {
+int moe_tile_rows(int T, bool fp4_scratch) {
     if (T <= 32) return 8;
     if (T <= 64) return 16;
     if (T <= 256) return 32;
-    if (current_device_supports_nvfp4_mma()) return 64;
+    if (fp4_scratch && current_device_supports_nvfp4_mma()) return 64;
     return T <= 512 ? 32 : 128;
 }
 
@@ -322,8 +284,10 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const std:
         }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-            mma_bf16(acc[mt][0], a[mt], b[kk][0][0], b[kk][0][1]);
-            mma_bf16(acc[mt][1], a[mt], b[kk][1][0], b[kk][1][1]);
+            mma_bf16(acc[mt][0][0], acc[mt][0][1], acc[mt][0][2], acc[mt][0][3], a[mt][0],
+                     a[mt][1], a[mt][2], a[mt][3], b[kk][0][0], b[kk][0][1]);
+            mma_bf16(acc[mt][1][0], acc[mt][1][1], acc[mt][1][2], acc[mt][1][3], a[mt][0],
+                     a[mt][1], a[mt][2], a[mt][3], b[kk][1][0], b[kk][1][1]);
         }
         after(kk);
     }
@@ -369,7 +333,8 @@ __global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmA
         for (int i = 0; i < kLoadA; ++i) {
             const int r = (tid >> 3) + 32 * i, c = tid & 7;
             if (TM >= 32 || r < TM) {
-                cp_async16(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8, r < n ? 16 : 0);
+                cp_async_zfill<16, Cache::cg>(A + swz<KCH>(r, c), arow[i] + ks * BK + c * 8,
+                                              r < n ? 16 : 0);
             }
         }
     };
@@ -380,9 +345,9 @@ __global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmA
         for (int i = 0; i < TN * CPR / NT; ++i) {
             const int id = tid + i * NT, row = id / CPR, ch = id % CPR;
             const int sw_ch = C::SWIZZLE_W ? (ch ^ (row & 3)) : ch;
-            cp_async16(ws + row * C::WSTRIDE + sw_ch * 16,
-                       code_tile + static_cast<std::int64_t>(row) * C::CODE_ROW + chunk * C::WCODE +
-                           ch * 16);
+            cp_async<16, Cache::cg>(ws + row * C::WSTRIDE + sw_ch * 16,
+                                    code_tile + static_cast<std::int64_t>(row) * C::CODE_ROW +
+                                        chunk * C::WCODE + ch * 16);
         }
     };
     auto issue = [&](int j) {
@@ -391,9 +356,10 @@ __global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmA
     };
 
     for (int id = tid; id < C::SC_BYTES / 4; id += NT) {
-        cp_async4(sc_smem + id * 4,
-                  scale_tile + (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
-                      (id * 4) % C::SCALE_ROW);
+        cp_async<4, Cache::ca>(
+            sc_smem + id * 4,
+            scale_tile + (id * 4 / C::SCALE_ROW) * static_cast<std::int64_t>(C::SCALE_ROW) +
+                (id * 4) % C::SCALE_ROW);
     }
 #pragma unroll
     for (int j = 0; j < C::WS - 1; ++j)
@@ -527,9 +493,7 @@ __global__ void __launch_bounds__(NT, TM == 16 ? 2 : 1) wgemm_kernel(const GemmA
 template <Mode MODE, int K, int TM>
 void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
     constexpr int SMEM = Cfg<K, TM>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        wgemm_kernel<MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    if (attr != cudaSuccess) throw std::runtime_error("moe_prefill: shared memory attribute failed");
+    ensure_dynamic_smem(wgemm_kernel<MODE, K, TM>, SMEM);
     wgemm_kernel<MODE, K, TM><<<grid, NT, SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -541,16 +505,27 @@ void launch_wgemm(const GemmArgs& g, int grid, cudaStream_t stream) {
 
 __device__ __forceinline__ uint4 g8_ld_stream_u4(const void* p, std::uint64_t pol) {
     uint4 v;
-    asm volatile(
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(p), "l"(pol));
+    if constexpr (l2::hinted<l2::Evict::first>) {
+        asm volatile(
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(p), "l"(pol));
+    } else {
+        asm volatile(
+            "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(p));
+    }
     return v;
 }
 
 __device__ __forceinline__ std::uint16_t g8_ld_scale2(const void* p, std::uint64_t pol) {
     std::uint16_t v;
-    asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+    if constexpr (l2::hinted<l2::Evict::first>) {
+        asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
+    } else {
+        asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    }
     return v;
 }
 
@@ -570,16 +545,6 @@ __device__ __forceinline__ void g8_decode_nvfp4(uint4 q, std::uint16_t s, std::u
             o[4 * w + b]            = *reinterpret_cast<const std::uint32_t*>(&cs);
         }
     }
-}
-
-__device__ __forceinline__ void g8_mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
-                                            std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                            std::uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 struct G8WFrag {
@@ -631,6 +596,7 @@ moe_grouped_up_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
 
     pdl_wait();
     pdl_trigger();
+    const __nv_bfloat16* xs = pdl_coherent(x);
     const int tile_idx = static_cast<int>(blockIdx.y);
     if (tile_idx >= *pdl_coherent(ws.tiles_n)) return;
     const int4 tile = pdl_coherent(ws.tiles)[tile_idx];
@@ -648,7 +614,7 @@ moe_grouped_up_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
     for (int ch = 0; ch < kChunks; ++ch) {
         const int r = ch * 8 + g;
         xrows[ch] =
-            (r < n) ? (x + static_cast<std::size_t>(pdl_coherent(ws.pair_token)[pb + r]) * K)
+            (r < n) ? (xs + static_cast<std::size_t>(pdl_coherent(ws.pair_token)[pb + r]) * K)
                     : nullptr;
     }
     const std::uint64_t wpol  = l2::policy<l2::Evict::first>();
@@ -677,8 +643,8 @@ moe_grouped_up_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
                 g8_load_x(xrows[ch], c, xv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
-                                xv[2 * i + 1]);
+                    mma_bf16(d[ch][0], d[ch][1], d[ch][2], d[ch][3], a[2 * i], b[2 * i],
+                             a[2 * i + 1], b[2 * i + 1], xv[2 * i], xv[2 * i + 1]);
                 }
             }
         }
@@ -789,8 +755,8 @@ moe_grouped_down_kernel(const std::uint8_t* __restrict__ w2,
                 g8_load_x(xrows[ch], c, xv);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    g8_mma_bf16(d[ch], a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], xv[2 * i],
-                                xv[2 * i + 1]);
+                    mma_bf16(d[ch][0], d[ch][1], d[ch][2], d[ch][3], a[2 * i], b[2 * i],
+                             a[2 * i + 1], b[2 * i + 1], xv[2 * i], xv[2 * i + 1]);
                 }
             }
         }
@@ -832,34 +798,10 @@ moe_grouped_down_kernel(const std::uint8_t* __restrict__ w2,
 // with weights fetched once and zero software weight dequantization (838 TFLOPS effective peak,
 // ~0.9% activation RMS error — ~2.5x tighter than single E4M3 and ~11x tighter than 1-term E2M1).
 
-__device__ __forceinline__ std::uint8_t cvt_e2m1_pair(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    std::uint32_t packed;
-    asm("{\n"
-        ".reg .b8 b;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 b, %2, %1;\n"
-        "cvt.u32.u8 %0, b;\n"
-        "}"
-        : "=r"(packed)
-        : "f"(lo), "f"(hi));
-    return static_cast<std::uint8_t>(packed & 0xffu);
-#else
-    (void)lo;
-    (void)hi;
-    return 0u;
-#endif
-}
-
 __device__ __forceinline__ float ue4m3_to_float(std::uint8_t u) {
     __nv_fp8_e4m3 f;
     f.__x = u;
     return static_cast<float>(f);
-}
-
-__device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src, int src_bytes = 8) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
-                 :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
 }
 
 __device__ __forceinline__ int swz64(int row, int seg16) {
@@ -881,7 +823,7 @@ __device__ __forceinline__ void quant_block16_2term(
     float rmax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const std::uint8_t pb = cvt_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
+        const std::uint8_t pb = quant_e2m1_pair(v[2 * i] * inv_hi, v[2 * i + 1] * inv_hi);
         bhi[i]                = pb;
         const std::uint32_t d = bf16x2_from_e2m1x2(pb);
         const float r0        = fmaf(-bf_lo(d), eff_hi, v[2 * i]);
@@ -903,7 +845,7 @@ __device__ __forceinline__ void quant_block16_2term(
     std::uint8_t blo[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        blo[i] = cvt_e2m1_pair(rem[2 * i] * inv_lo, rem[2 * i + 1] * inv_lo);
+        blo[i] = quant_e2m1_pair(rem[2 * i] * inv_lo, rem[2 * i + 1] * inv_lo);
     }
     uint2 out_lo;
     std::memcpy(&out_lo, blo, 8);
@@ -1064,8 +1006,8 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         const int koff       = ks * (kFp4BK / 2) + ac * 16;
         const int ab         = ar < n ? 16 : 0;
         const std::size_t ao = static_cast<std::size_t>(src_a) * CODE_ROW + koff;
-        cp_async16(ahis + swz64(ar, ac), g.a_hi + ao, ab);
-        cp_async16(alos + swz64(ar, ac), g.a_lo + ao, ab);
+        cp_async_zfill<16, Cache::cg>(ahis + swz64(ar, ac), g.a_hi + ao, ab);
+        cp_async_zfill<16, Cache::cg>(alos + swz64(ar, ac), g.a_lo + ao, ab);
         l2::cp_async16<l2::Evict::first>(
             ws_p + swz64(ar, ac),
             w_code_tile + static_cast<std::size_t>(ar) * CODE_ROW + koff, pol_first);
@@ -1073,16 +1015,19 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
             ws_p + swz64(wr1, ac),
             w_code_tile + static_cast<std::size_t>(wr1) * CODE_ROW + koff, pol_first);
         if (tid < 64) {
-            cp_async8(schis + sc_a_r * 8,
-                      g.s_hi + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
-                      sc_a_r < n ? 8 : 0);
+            cp_async_zfill<8, Cache::ca>(
+                schis + sc_a_r * 8,
+                g.s_hi + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
+                sc_a_r < n ? 8 : 0);
         } else if (tid < 128) {
-            cp_async8(sclos + sc_a_r * 8,
-                      g.s_lo + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
-                      sc_a_r < n ? 8 : 0);
+            cp_async_zfill<8, Cache::ca>(
+                sclos + sc_a_r * 8,
+                g.s_lo + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
+                sc_a_r < n ? 8 : 0);
         } else {
-            cp_async8(scws + sc_w_r * 8,
-                      w_scale_tile + static_cast<std::size_t>(sc_w_r) * SCALE_ROW + ks * 8, 8);
+            cp_async_zfill<8, Cache::ca>(
+                scws + sc_w_r * 8,
+                w_scale_tile + static_cast<std::size_t>(sc_w_r) * SCALE_ROW + ks * 8, 8);
         }
         cp_commit();
     };
@@ -1457,7 +1402,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
     prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
                                                          ws.wts, ws.counts);
     CUDA_CHECK(cudaGetLastError());
-    const int tm = moe_tile_rows(T);
+    const int tm = moe_tile_rows(T, ws.fp4_buf != nullptr);
     const int max_tiles = moe_max_tiles_for(T, tm);
     if (T <= 256) {
         prefill_route_plan_kernel<true><<<1, 256, 0, stream>>>(ws.idx, T, tm, ws);
@@ -1526,6 +1471,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
         auto* a2  = reinterpret_cast<float*>(slo + sb);
         quantize_act_nvfp4_2term_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
             x, chi, clo, shi, slo, a2);
+        CUDA_CHECK(cudaGetLastError());
         Fp4Gemm2Args fg{experts.w13, experts.w13_scale, experts.w13_gate_factor,
                         experts.w13_up_factor, chi, clo, shi, slo, a2, ws,
                         reinterpret_cast<std::uint16_t*>(ws.act)};
@@ -1557,6 +1503,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
         auto* a2  = reinterpret_cast<float*>(slo + sb);
         quantize_act_nvfp4_2term_k512_kernel<<<static_cast<unsigned>((pairs + 7) / 8), 256, 0, stream>>>(
             ws.act, pairs, chi, clo, shi, slo, a2);
+        CUDA_CHECK(cudaGetLastError());
         Fp4Gemm2Args fg{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
                         chi, clo, shi, slo, a2, ws, reinterpret_cast<std::uint16_t*>(ws.down)};
         wgemm_nvfp4_2term_kernel<Mode::Down, kInter>

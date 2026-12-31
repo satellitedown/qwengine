@@ -24,11 +24,11 @@ std::string sse_error_event(const ApiError& error) {
     return "data: " + make_error_body(error) + "\n\n";
 }
 
-ApiError internal_error(const std::string& message) {
+ApiError internal_error() {
     ApiError error;
     error.status  = 500;
     error.type    = "internal_error";
-    error.message = message;
+    error.message = "internal server error";
     return error;
 }
 
@@ -48,6 +48,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
+        limits.image_input        = options_.engine.enable_vision;
         limits.allow_strict_tools = options_.allow_strict_tools;
         request                   = parse_chat_completion_request(parse_json_body(req), limits);
         validate_openai_model(request.model, options_.model_id);
@@ -79,7 +80,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         return;
     } catch (const std::exception& exception) {
         logger_->error("request {} rejected: {}", req_id, exception.what());
-        write_openai_error(res, internal_error(exception.what()));
+        write_openai_error(res, internal_error());
         return;
     }
 
@@ -97,7 +98,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             return;
         } catch (const std::exception& exception) {
             lifecycle->failure(exception.what());
-            write_openai_error(res, internal_error(exception.what()));
+            write_openai_error(res, internal_error());
             return;
         }
         lifecycle->done(outcome);
@@ -106,7 +107,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                    prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(exception.what());
-            write_openai_error(res, internal_error(exception.what()));
+            write_openai_error(res, internal_error());
         }
         return;
     }
@@ -148,7 +149,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     return false;
                 } catch (const ResponseRenderFailure& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
 
                 GenerationOutcome outcome;
@@ -186,13 +187,13 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     return false;
                 } catch (const ResponseRenderFailure& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 } catch (const ApiException& exception) {
                     lifecycle->failure(exception.error().message);
                     return send_error(exception.error());
                 } catch (const std::exception& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
 
                 lifecycle->done(outcome);
@@ -201,7 +202,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                     terminal = encoder->finish(outcome);
                 } catch (const std::exception& exception) {
                     lifecycle->response_failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
                 try {
                     transport.write(terminal);
@@ -220,7 +221,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             });
     } catch (const std::exception& exception) {
         lifecycle->failure(exception.what());
-        write_openai_error(res, internal_error(exception.what()));
+        write_openai_error(res, internal_error());
     }
 }
 

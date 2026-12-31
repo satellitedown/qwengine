@@ -12,6 +12,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -86,7 +89,7 @@ std::vector<uint8_t> base64_decode(std::string_view input, std::size_t max_bytes
     }();
 
     std::vector<uint8_t> out;
-    out.reserve((input.size() / 4) * 3 + 3);
+    out.reserve(std::min<std::size_t>((input.size() / 4) * 3 + 3, max_bytes));
     uint32_t buf = 0;
     int bits     = 0;
     for (unsigned char ch : input) {
@@ -116,14 +119,26 @@ bool is_webp(const uint8_t* data, std::size_t size) noexcept {
     return size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
+// Hard cap on decoded dimensions/pixels so a small compressed image cannot trigger a multi-GB
+// decode allocation before smart_resize downscales it.
+constexpr int kMaxDecodeDimension = 32768;
+
+bool decode_dims_ok(int width, int height, std::int64_t max_pixels) noexcept {
+    return width > 0 && height > 0 && width <= kMaxDecodeDimension &&
+           height <= kMaxDecodeDimension &&
+           static_cast<std::int64_t>(width) * static_cast<std::int64_t>(height) <= max_pixels;
+}
+
 struct DecodedRgb {
     int32_t width  = 0;
     int32_t height = 0;
     std::vector<uint8_t> rgb;  // [height * width * 3]
 };
 
-bool try_decode_webp(const uint8_t* data, std::size_t size, DecodedRgb& out) {
+bool try_decode_webp(const uint8_t* data, std::size_t size, std::int64_t max_pixels,
+                     DecodedRgb& out) {
     using WebPDecodeRGBFn = uint8_t* (*)(const uint8_t*, std::size_t, int*, int*);
+    using WebPGetInfoFn   = int (*)(const uint8_t*, std::size_t, int*, int*);
     using WebPFreeFn      = void (*)(void*);
     static void* lib = []() -> void* {
         void* h = dlopen("libwebp.so.7", RTLD_LAZY | RTLD_LOCAL);
@@ -132,44 +147,57 @@ bool try_decode_webp(const uint8_t* data, std::size_t size, DecodedRgb& out) {
     }();
     if (!lib) return false;
     static auto decode_rgb = reinterpret_cast<WebPDecodeRGBFn>(dlsym(lib, "WebPDecodeRGB"));
+    static auto get_info   = reinterpret_cast<WebPGetInfoFn>(dlsym(lib, "WebPGetInfo"));
     static auto webp_free  = reinterpret_cast<WebPFreeFn>(dlsym(lib, "WebPFree"));
-    if (!decode_rgb || !webp_free) return false;
+    if (!decode_rgb || !get_info || !webp_free) return false;
     int w = 0, h = 0;
+    if (!get_info(data, size, &w, &h) || !decode_dims_ok(w, h, max_pixels)) return false;
     uint8_t* ptr = decode_rgb(data, size, &w, &h);
-    if (!ptr || w <= 0 || h <= 0) {
+    if (!ptr || !decode_dims_ok(w, h, max_pixels)) {
         if (ptr) webp_free(ptr);
         return false;
     }
+    const std::unique_ptr<uint8_t, WebPFreeFn> guard(ptr, webp_free);
     out.width  = w;
     out.height = h;
     out.rgb.assign(ptr, ptr + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
-    webp_free(ptr);
     return true;
 }
 
-DecodedRgb decode_image_rgb(const uint8_t* data, std::size_t size) {
+DecodedRgb decode_image_rgb(const uint8_t* data, std::size_t size, std::int64_t max_pixels) {
     if (!data || size == 0) {
         throw std::invalid_argument("empty image bytes");
     }
     DecodedRgb out;
     if (is_webp(data, size)) {
-        if (try_decode_webp(data, size, out)) {
+        if (try_decode_webp(data, size, max_pixels, out)) {
             return out;
         }
         throw std::invalid_argument("WebP image decoding failed (libwebp unavailable or corrupt image)");
     }
+    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("image payload exceeds decoder size limit");
+    }
+    const int encoded_size = static_cast<int>(size);
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (!stbi_info_from_memory(data, encoded_size, &info_w, &info_h, &info_comp) ||
+        !decode_dims_ok(info_w, info_h, max_pixels)) {
+        throw std::invalid_argument(
+            "image dimensions exceed supported limits or image header is corrupt");
+    }
     int w = 0, h = 0, comp = 0;
     unsigned char* pixels =
-        stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, /*desired_channels=*/3);
+        stbi_load_from_memory(data, encoded_size, &w, &h, &comp, /*desired_channels=*/3);
     if (!pixels || w <= 0 || h <= 0) {
         const char* reason = stbi_failure_reason();
         throw std::invalid_argument(std::string("failed to decode image: ") +
                                     (reason ? reason : "unknown error"));
     }
+    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> guard(pixels,
+                                                                          &stbi_image_free);
     out.width  = w;
     out.height = h;
     out.rgb.assign(pixels, pixels + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3U);
-    stbi_image_free(pixels);
     return out;
 }
 
@@ -239,16 +267,37 @@ void parallel_for_rows(int32_t n_rows, int64_t work_units, Fn&& fn) {
         fn(0, n_rows);
         return;
     }
+    std::vector<std::exception_ptr> errors(static_cast<std::size_t>(nthreads));
     std::vector<std::thread> pool;
     pool.reserve(static_cast<std::size_t>(nthreads - 1));
     const int32_t chunk = (n_rows + nthreads - 1) / nthreads;
-    for (int32_t t = 1; t < nthreads; ++t) {
-        const int32_t lo = t * chunk;
-        const int32_t hi = std::min(n_rows, lo + chunk);
-        if (lo < hi) pool.emplace_back([&, lo, hi] { fn(lo, hi); });
+    auto run = [&](int32_t index, int32_t lo, int32_t hi) noexcept {
+        try {
+            fn(lo, hi);
+        } catch (...) {
+            errors[static_cast<std::size_t>(index)] = std::current_exception();
+        }
+    };
+    auto join_all = [&] {
+        for (auto& th : pool) {
+            if (th.joinable()) th.join();
+        }
+    };
+    try {
+        for (int32_t t = 1; t < nthreads; ++t) {
+            const int32_t lo = t * chunk;
+            const int32_t hi = std::min(n_rows, lo + chunk);
+            if (lo < hi) pool.emplace_back(run, t, lo, hi);
+        }
+    } catch (...) {
+        join_all();
+        throw;
     }
-    fn(0, std::min(n_rows, chunk));
-    for (auto& th : pool) th.join();
+    run(0, 0, std::min(n_rows, chunk));
+    join_all();
+    for (const std::exception_ptr& error : errors) {
+        if (error) std::rethrow_exception(error);
+    }
 }
 
 std::vector<uint8_t> resize_rgb_bicubic(const uint8_t* src, int32_t in_w, int32_t in_h,
@@ -368,41 +417,58 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     // Bounded host LRU cache of patchified images keyed by (FNV-1a hash, size, resize options)
     // so multi-turn conversations that resend the same base64 images skip PNG decode + resize.
     struct CacheKey {
-        uint64_t hash      = 0;
-        std::size_t size   = 0;
-        int32_t min_pixels = 0;
-        int32_t max_pixels = 0;
+        uint64_t hash                  = 0;
+        std::size_t size               = 0;
+        int32_t min_pixels             = 0;
+        int32_t max_pixels             = 0;
+        int32_t patch_size             = 0;
+        int32_t merge_size             = 0;
+        int32_t temporal_patch_size    = 0;
         bool operator==(const CacheKey& o) const noexcept {
             return hash == o.hash && size == o.size && min_pixels == o.min_pixels &&
-                   max_pixels == o.max_pixels;
+                   max_pixels == o.max_pixels && patch_size == o.patch_size &&
+                   merge_size == o.merge_size && temporal_patch_size == o.temporal_patch_size;
         }
     };
     struct CacheKeyHash {
         std::size_t operator()(const CacheKey& k) const noexcept {
-            return static_cast<std::size_t>(k.hash ^ (uint64_t(k.size) * 0x9e3779b97f4a7c15ULL) ^
-                                            (uint64_t(k.max_pixels) << 16));
+            return static_cast<std::size_t>(
+                k.hash ^ (uint64_t(k.size) * 0x9e3779b97f4a7c15ULL) ^
+                (uint64_t(k.max_pixels) << 16) ^ (uint64_t(k.min_pixels) << 32) ^
+                (uint64_t(k.patch_size) << 4) ^ (uint64_t(k.merge_size) << 8) ^
+                (uint64_t(k.temporal_patch_size) << 12));
         }
     };
     struct CacheEntry {
         CacheKey key;
-        ProcessedImage img;
+        std::size_t bytes = 0;
+        std::shared_ptr<const ProcessedImage> img;
     };
     static std::mutex cache_mu;
     static std::list<CacheEntry> cache_lru;
     static std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cache_map;
+    static std::size_t cache_bytes = 0;
     static constexpr std::size_t kMaxCachedImages = 16;
+    static constexpr std::size_t kMaxCachedBytes  = 64ULL << 20;
 
-    const CacheKey ckey{content_hash, size, options.min_pixels, options.max_pixels};
+    const CacheKey ckey{content_hash,      size,
+                        options.min_pixels, options.max_pixels,
+                        options.patch_size, options.merge_size,
+                        options.temporal_patch_size};
+    std::shared_ptr<const ProcessedImage> cached;
     {
         std::lock_guard lock(cache_mu);
         auto it = cache_map.find(ckey);
         if (it != cache_map.end()) {
             cache_lru.splice(cache_lru.begin(), cache_lru, it->second);
-            return it->second->img;
+            cached = it->second->img;
         }
     }
+    if (cached) { return *cached; }
 
-    const DecodedRgb decoded = decode_image_rgb(data, size);
+    const std::int64_t decode_pixel_cap =
+        std::max<std::int64_t>(options.max_pixels, 64LL * 1024 * 1024);
+    const DecodedRgb decoded = decode_image_rgb(data, size, decode_pixel_cap);
     const int32_t factor     = options.patch_size * options.merge_size;
     const ResizedDims dims   = smart_resize(decoded.height, decoded.width, factor,
                                             options.min_pixels, options.max_pixels);
@@ -475,13 +541,21 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     {
         std::lock_guard lock(cache_mu);
         auto it = cache_map.find(ckey);
+        const std::size_t entry_bytes = out.patches_bf16.size() * sizeof(std::uint16_t);
         if (it == cache_map.end()) {
-            while (cache_lru.size() >= kMaxCachedImages) {
-                cache_map.erase(cache_lru.back().key);
-                cache_lru.pop_back();
+            if (entry_bytes <= kMaxCachedBytes) {
+                while (!cache_lru.empty() &&
+                       (cache_lru.size() >= kMaxCachedImages ||
+                        cache_bytes + entry_bytes > kMaxCachedBytes)) {
+                    cache_bytes -= cache_lru.back().bytes;
+                    cache_map.erase(cache_lru.back().key);
+                    cache_lru.pop_back();
+                }
+                cache_lru.push_front(CacheEntry{
+                    ckey, entry_bytes, std::make_shared<const ProcessedImage>(out)});
+                cache_map[ckey] = cache_lru.begin();
+                cache_bytes += entry_bytes;
             }
-            cache_lru.push_front(CacheEntry{ckey, out});
-            cache_map[ckey] = cache_lru.begin();
         }
     }
     return out;

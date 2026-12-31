@@ -127,9 +127,14 @@ void read_bf16_concat(const SafetensorsModel& model, const std::vector<std::stri
 }
 
 void read_single_u8(const SafetensorsModel& model, const std::string& name,
-                    std::uint64_t expect_bytes, std::uint8_t* dst, std::uint64_t& bytes_read) {
+                    const char* expected_dtype, std::uint64_t expect_bytes, std::uint8_t* dst,
+                    std::uint64_t& bytes_read) {
     const auto ref = model.at(name);
-    if (ref->bytes != expect_bytes) {
+    if (ref->dtype != expected_dtype) {
+        throw std::runtime_error("weights: " + name + " has dtype " + ref->dtype + ", expected " +
+                                 expected_dtype);
+    }
+    if (ref->bytes != expect_bytes || ref->numel() != static_cast<std::int64_t>(expect_bytes)) {
         throw std::runtime_error("weights: " + name + " has " + std::to_string(ref->bytes) +
                                  " B, expected " + std::to_string(expect_bytes));
     }
@@ -420,6 +425,13 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                     if (ref->dtype != "BF16") {
                         throw std::runtime_error("weights: expected BF16 for " + it.srcs.front());
                     }
+                    const std::uint64_t expect_bytes =
+                        std::uint64_t(it.n) * std::uint64_t(it.k) * sizeof(std::uint16_t);
+                    if (ref->bytes != expect_bytes || ch.row0 < 0 || ch.rows <= 0 ||
+                        ch.row0 > it.n - ch.rows) {
+                        throw std::runtime_error("weights: " + it.srcs.front() + " shape does not "
+                                                 "match the dense plan");
+                    }
                     const std::size_t byte_off =
                         std::size_t(ch.row0) * std::size_t(it.k) * sizeof(std::uint16_t);
                     ref.file->read_range(ref->offset + byte_off, ch.bytes, dst16);
@@ -659,10 +671,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                             const int e = next_e.fetch_add(1, std::memory_order_relaxed);
                             if (e >= kExperts) break;
                             const std::string ep = cur_lpfx + std::to_string(e) + ".";
-                            read_single_u8(model, ep + "gate_proj.weight", kGateCodeExp, gc.data(), local_bytes);
-                            read_single_u8(model, ep + "up_proj.weight", kGateCodeExp, uc.data(), local_bytes);
-                            read_single_u8(model, ep + "gate_proj.weight_scale", kGateScaleExp, gs.data(), local_bytes);
-                            read_single_u8(model, ep + "up_proj.weight_scale", kGateScaleExp, us.data(), local_bytes);
+                            read_single_u8(model, ep + "gate_proj.weight", "U8", kGateCodeExp,
+                                           gc.data(), local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight", "U8", kGateCodeExp,
+                                           uc.data(), local_bytes);
+                            read_single_u8(model, ep + "gate_proj.weight_scale", "F8_E4M3",
+                                           kGateScaleExp, gs.data(), local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight_scale", "F8_E4M3",
+                                           kGateScaleExp, us.data(), local_bytes);
                             h_w13_gf[e] = read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
                             h_w13_uf[e] = read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
 
@@ -679,9 +695,10 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                                             us.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
                             }
 
-                            read_single_u8(model, ep + "down_proj.weight", kW2CodeExp,
+                            read_single_u8(model, ep + "down_proj.weight", "U8", kW2CodeExp,
                                            h_w2_c + std::uint64_t(e) * kW2CodeExp, local_bytes);
-                            read_single_u8(model, ep + "down_proj.weight_scale", kW2ScaleExp,
+                            read_single_u8(model, ep + "down_proj.weight_scale", "F8_E4M3",
+                                           kW2ScaleExp,
                                            h_w2_s + std::uint64_t(e) * kW2ScaleExp, local_bytes);
                             h_w2_f[e] = read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
                         }
@@ -931,6 +948,12 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
 
 void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream) {
     if (vocab.empty()) return;
+    for (const std::int32_t id : vocab) {
+        if (id < 0 || id >= static_cast<std::int32_t>(dims::kVocab)) {
+            throw std::runtime_error("weights: draft vocabulary id out of range: " +
+                                     std::to_string(id));
+        }
+    }
     const std::int32_t rows   = static_cast<std::int32_t>(vocab.size());
     const std::uint64_t cb    = align_up_u64(std::uint64_t(rows) * std::uint64_t(kHidden));
     const std::uint64_t sb    = align_up_u64(std::uint64_t(rows) * sizeof(__nv_bfloat16));

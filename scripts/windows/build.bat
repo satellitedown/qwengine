@@ -13,7 +13,9 @@ if not "%~1"=="" set "QWENGINE_CUDA_ARCH=%~1"
 if not defined QWENGINE_CUDA_ARCH (
   for /f "usebackq tokens=1,2 delims=. " %%A in (`nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2^>nul`) do (
     if not "%%A"=="" (
-      if "%%A.%%B"=="12.0" (
+      if "%%A.%%B"=="12.1" (
+        set "QWENGINE_CUDA_ARCH=121a"
+      ) else if "%%A.%%B"=="12.0" (
         set "QWENGINE_CUDA_ARCH=120a"
       ) else if "%%A.%%B"=="10.0" (
         set "QWENGINE_CUDA_ARCH=100a"
@@ -30,7 +32,13 @@ if not defined QWENGINE_CUDA_ARCH (
 if not defined QWENGINE_CUDA_ARCH set "QWENGINE_CUDA_ARCH=120a"
 echo Building qwengine for CUDA architecture %QWENGINE_CUDA_ARCH%...
 cd /d "%REPO%"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" -DCMAKE_CUDA_ARCHITECTURES=%QWENGINE_CUDA_ARCH% -DCUDAToolkit_ROOT="%CUDA_PATH%" || exit /b 1
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" "-DCMAKE_CUDA_ARCHITECTURES=%QWENGINE_CUDA_ARCH%" -DCUDAToolkit_ROOT="%CUDA_PATH%" || exit /b 1
 cmake --build build -j || exit /b 1
-for %%D in (cublas64_13.dll cublasLt64_13.dll cudart64_13.dll) do copy /y "%CUDA_PATH%\bin\x86_64\%%D" build\apps\ >nul
+for %%D in (cublas64_13.dll cublasLt64_13.dll cudart64_13.dll) do (
+  copy /y "%CUDA_PATH%\bin\x86_64\%%D" build\apps\ >nul
+  if errorlevel 1 (
+    echo Missing CUDA DLL: %%D
+    exit /b 1
+  )
+)
 echo Built: %REPO%\build\apps\qwengine-serve.exe

@@ -8,6 +8,7 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -16,11 +17,11 @@
 namespace qwengine::serve {
 namespace {
 
-ApiError internal_error(const std::string& message) {
+ApiError internal_error() {
     ApiError error;
     error.status  = 500;
     error.type    = "api_error";
-    error.message = message;
+    error.message = "internal server error";
     return error;
 }
 
@@ -37,13 +38,15 @@ void HttpServer::handle_anthropic_count_tokens(const httplib::Request& req, http
         limits.default_max_tokens = options_.default_max_tokens;
         limits.image_input        = options_.engine.enable_vision;
         const AnthropicRequest request = parse_anthropic_messages_request(parse_json_body(req), limits);
-        const int tokens = service_->count_prompt_tokens(request.generation,
-                                                         [&req] { return client_disconnected(req); });
+        const std::uint32_t tokens =
+            service_->count_prompt_tokens(request.generation,
+                                          [&req] { return client_disconnected(req); });
         res.set_content(nlohmann::json{{"input_tokens", tokens}}.dump(), "application/json");
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error());
     } catch (const std::exception& exception) {
-        write_anthropic_error(res, internal_error(exception.what()));
+        logger_->error("POST /v1/messages/count_tokens: {}", exception.what());
+        write_anthropic_error(res, internal_error());
     }
 }
 
@@ -58,7 +61,8 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
         write_anthropic_error(res, exception.error());
         return;
     } catch (const std::exception& exception) {
-        write_anthropic_error(res, internal_error(exception.what()));
+        logger_->error("POST /v1/messages: {}", exception.what());
+        write_anthropic_error(res, internal_error());
         return;
     }
 
@@ -81,7 +85,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
         return;
     } catch (const std::exception& exception) {
         logger_->error("request {} rejected: {}", req_id, exception.what());
-        write_anthropic_error(res, internal_error(exception.what()));
+        write_anthropic_error(res, internal_error());
         return;
     }
 
@@ -107,7 +111,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
             return;
         } catch (const std::exception& exception) {
             lifecycle->failure(exception.what());
-            write_anthropic_error(res, internal_error(exception.what()));
+            write_anthropic_error(res, internal_error());
             return;
         }
         lifecycle->done(outcome);
@@ -116,7 +120,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
                                    prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(exception.what());
-            write_anthropic_error(res, internal_error(exception.what()));
+            write_anthropic_error(res, internal_error());
         }
         return;
     }
@@ -140,8 +144,11 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
                         render_and_write(transport, [&] { return AnthropicStream::error_event(error); });
                         sink.done();
                         return true;
-                    } catch (...) {
+                    } catch (const ClientDisconnected&) {
                         lifecycle->response_failure("client disconnected");
+                        return false;
+                    } catch (const ResponseRenderFailure& exception) {
+                        lifecycle->response_failure(exception.what());
                         return false;
                     }
                 };
@@ -152,7 +159,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
                     return false;
                 } catch (const ResponseRenderFailure& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
 
                 GenerationOutcome outcome;
@@ -173,13 +180,13 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
                     return false;
                 } catch (const ResponseRenderFailure& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 } catch (const ApiException& exception) {
                     lifecycle->failure(exception.error().message);
                     return send_error(exception.error());
                 } catch (const std::exception& exception) {
                     lifecycle->failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
 
                 lifecycle->done(outcome);
@@ -192,7 +199,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
                     return false;
                 } catch (const std::exception& exception) {
                     lifecycle->response_failure(exception.what());
-                    return send_error(internal_error(exception.what()));
+                    return send_error(internal_error());
                 }
             },
             [stream, lifecycle](bool successful) {
@@ -203,7 +210,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
             });
     } catch (const std::exception& exception) {
         lifecycle->failure(exception.what());
-        write_anthropic_error(res, internal_error(exception.what()));
+        write_anthropic_error(res, internal_error());
     }
 }
 

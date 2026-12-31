@@ -53,11 +53,15 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
                                  std::to_string(tids.size()));
     }
     for (int i = 0; i < kernels::kDflashNumTaps; ++i) {
-        if (tids[std::size_t(i)] < 0 || tids[std::size_t(i)] + 1 >= dims::kLayers) {
+        if (tids[std::size_t(i)] < 0 || tids[std::size_t(i)] >= dims::kLayers - 1) {
             throw std::runtime_error("dflash: target_layer_id out of range: " +
                                      std::to_string(tids[std::size_t(i)]));
         }
         c.target_layer_ids[std::size_t(i)] = tids[std::size_t(i)];
+    }
+    if (c.mask_token_id < 0 || c.mask_token_id >= static_cast<std::int32_t>(dims::kVocab)) {
+        throw std::runtime_error("dflash: mask_token_id out of range: " +
+                                 std::to_string(c.mask_token_id));
     }
 
     auto expect = [](std::int64_t got, std::int64_t want, const char* name) {
@@ -250,12 +254,14 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     const std::size_t cb_bytes       = cb_elems * sizeof(std::uint16_t);
     const std::size_t cb_total_bytes = align_up(cb_bytes) + align_up(cb_bytes);
 
-    int force_cb_vram = -1;
-    if (const char* env = std::getenv("QWENGINE_DFLASH_CODEBOOK_VRAM")) {
-        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
-        else if (std::strcmp(env, "1") == 0) force_cb_vram = 1;
-    } else if (const char* env = std::getenv("QWENGINE_EMBED_VRAM")) {
-        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
+    int force_cb_vram         = -1;
+    const char* codebook_env  = std::getenv("QWENGINE_DFLASH_CODEBOOK_VRAM");
+    if (codebook_env != nullptr && codebook_env[0] != '\0') {
+        if (std::strcmp(codebook_env, "0") == 0) force_cb_vram = 0;
+        else if (std::strcmp(codebook_env, "1") == 0) force_cb_vram = 1;
+    } else if (const char* env = std::getenv("QWENGINE_EMBED_VRAM");
+               env != nullptr && std::strcmp(env, "0") == 0) {
+        force_cb_vram = 0;
     }
     std::size_t free_vram = 0, total_vram = 0;
     const bool cb_in_vram =

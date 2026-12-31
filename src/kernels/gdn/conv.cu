@@ -140,9 +140,15 @@ __global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
     pdl_trigger();
     const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t c2 = 2 * p;
-    if (c2 >= kConvC) { return; }
+    if (c2 >= kConvC) {
+        pdl_wait();
+        return;
+    }
     const int b = static_cast<int>(blockIdx.y);
-    if (pdl_load_settled(&seqs[b].valid) <= 0) { return; }
+    if (pdl_load_settled(&seqs[b].valid) <= 0) {
+        pdl_wait();
+        return;
+    }
     const GdnSlotView view = views[pdl_load_settled(&seqs[b].slot)];
     const std::int32_t sl  = pdl_load_settled(&view.control->source_slot);
     const float4 w0        = conv_weight(weight, c2);
@@ -174,9 +180,15 @@ __global__ void conv_record_batched_kernel(const __nv_bfloat16* __restrict__ x,
     pdl_trigger();
     const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t c2 = 2 * p;
-    if (c2 >= kConvC) { return; }
+    if (c2 >= kConvC) {
+        pdl_wait();
+        return;
+    }
     const int b = static_cast<int>(blockIdx.y);
-    if (pdl_load_settled(&seqs[b].valid) <= 0) { return; }
+    if (pdl_load_settled(&seqs[b].valid) <= 0) {
+        pdl_wait();
+        return;
+    }
     const GdnSlotView view = views[pdl_load_settled(&seqs[b].slot)];
     const std::int32_t sl  = pdl_load_settled(&view.control->source_slot);
     const float4 w0        = conv_weight(weight, c2);
@@ -189,13 +201,13 @@ __global__ void conv_record_batched_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, view.rec_conv, sl, layer, c2, pf);
     std::int32_t write_bank = 0;
+    pdl_wait();
     if (pf.commit > 0) {
         store_vec(history + c2, s0);
         store_vec(history + kConvC + c2, s1);
         store_vec(history + 2 * kConvC + c2, s2);
         write_bank = pf.bank ^ 1;
     }
-    pdl_wait();
     const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(b * ExactT) * kXLd + c2;
     __nv_bfloat16* out_b    = out + static_cast<std::int64_t>(b * ExactT) * kConvC + c2;
     __nv_bfloat16* rec_base =

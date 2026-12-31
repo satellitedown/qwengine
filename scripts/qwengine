@@ -133,7 +133,11 @@ QWENGINE_EMBED_VRAM="${QWENGINE_EMBED_VRAM-}"
 QWENGINE_DFLASH_CODEBOOK_VRAM="${QWENGINE_DFLASH_CODEBOOK_VRAM-}"
 QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
 QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
-export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_START_TIMEOUT
+# Optional overrides stay unset when empty so the server's fallback logic sees them as absent.
+for name in QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS; do
+  if [[ -v $name && -n "${!name}" ]]; then export "$name"; else unset "$name"; fi
+done
 
 # ---- helpers --------------------------------------------------------------------------------------
 case "$HOST" in
@@ -201,15 +205,15 @@ cmd_serve() {
   fi
   if [[ -n "$QWENGINE_LOOP_DIR" ]]; then
     args+=(--loop "$QWENGINE_LOOP_DIR")
-    if [[ -n "$QWENGINE_LOOP_DEPTH" ]]; then
+    if [[ -n "${QWENGINE_LOOP_DEPTH-}" ]]; then
       args+=(--loop-depth "$QWENGINE_LOOP_DEPTH")
     fi
-    if [[ -n "$QWENGINE_LOOP_CD_OMEGA" ]]; then
+    if [[ -n "${QWENGINE_LOOP_CD_OMEGA-}" ]]; then
       args+=(--loop-cd-omega "$QWENGINE_LOOP_CD_OMEGA")
     fi
   fi
   local extra=()
-  if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
+  if [[ -n "${QWENGINE_EXTRA_ARGS-}" ]]; then
     read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
   fi
   cd "$ROOT"
@@ -240,7 +244,7 @@ cmd_start() {
     systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
     local env=() name
     for name in "${VARS[@]}"; do
-      if [[ -v $name ]]; then env+=("--setenv=$name=${!name}"); fi
+      if [[ -v $name && -n "${!name}" ]]; then env+=("--setenv=$name=${!name}"); fi
     done
     systemd-run --user --quiet --unit="$UNIT" --collect --service-type=exec \
       --description="Qwen4-35B-A3B NVFP4 (qwengine) on $HOST:$PORT" \

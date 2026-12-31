@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -124,6 +125,15 @@ void advise_willneed_mapped(const void*, std::size_t) noexcept {}
 bool mapping_mostly_resident(void*, std::size_t) noexcept { return false; }
 
 void* alloc_aligned_region(std::size_t bytes, std::size_t align) {
+    if (bytes == 0) {
+        throw std::invalid_argument("alloc_aligned_region: bytes must be nonzero");
+    }
+    if (align == 0 || (align & (align - 1)) != 0) {
+        throw std::invalid_argument("alloc_aligned_region: align must be a power of two");
+    }
+    if (bytes > std::numeric_limits<std::size_t>::max() - align) {
+        throw std::invalid_argument("alloc_aligned_region: bytes + align overflows");
+    }
     // Reserve an oversized range to find an aligned address, release it and claim exactly
     // the aligned part (VirtualFree cannot trim a reservation). Retry if another thread wins.
     for (int attempt = 0; attempt < 16; ++attempt) {
@@ -258,6 +268,23 @@ bool mapping_mostly_resident(void* addr, std::size_t len) noexcept {
 }
 
 void* alloc_aligned_region(std::size_t bytes, std::size_t align) {
+    if (bytes == 0) {
+        throw std::invalid_argument("alloc_aligned_region: bytes must be nonzero");
+    }
+    if (align == 0 || (align & (align - 1)) != 0) {
+        throw std::invalid_argument("alloc_aligned_region: align must be a power of two");
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+        throw std::runtime_error("alloc_aligned_region: cannot determine the page size");
+    }
+    if (align % static_cast<std::size_t>(ps) != 0) {
+        throw std::invalid_argument("alloc_aligned_region: align must be a multiple of the page "
+                                    "size");
+    }
+    if (bytes > std::numeric_limits<std::size_t>::max() - align) {
+        throw std::invalid_argument("alloc_aligned_region: bytes + align overflows");
+    }
     const std::size_t span = bytes + align;
     void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                        -1, 0);

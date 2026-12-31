@@ -30,8 +30,11 @@ public:
     PromptLookup();
 
     // Writes up to out.size() tokens and returns how many. The context is indexed incrementally;
-    // one that no longer extends the indexed tokens is indexed again from the start.
+    // callers must reset_context() when a slot starts a new sequence.
     std::uint32_t propose(std::span<const TokenId> context, std::span<TokenId> out);
+    // Drops the in-context index and estimates (new request on this slot); cross-request history
+    // is retained.
+    void reset_context() noexcept;
 
     // Appends a completed model output into the cross-request suffix cache so future requests
     // (e.g. repeated tool-call schemas, boilerplate, or regenerated files across sessions) can

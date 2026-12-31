@@ -63,15 +63,17 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const int tile = static_cast<int>(blockIdx.x);
     int extent     = *current_extent;
     extent         = extent < 0 ? 0 : (extent > k ? k : extent);
-    if (col > extent) { return; }
+    if (col > extent) {
+        pdl_wait();
+        return;
+    }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const bool relaxed       = cfg.spec_relaxed_tau > 0.0f;
-    if (greedy && !penalties && !relaxed) { return; }
-    if (tile == 0 && threadIdx.x == 0) {
-        workspace.group_done[col] = 0;
-        if (col == 0) { *workspace.speculative_finalize_count = 0; }
+    if (greedy && !penalties && !relaxed) {
+        pdl_wait();
+        return;
     }
 
     const int warp          = static_cast<int>(threadIdx.x) >> 5;
@@ -84,6 +86,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
 
     pdl_wait();
     const float* row = pdl_coherent(logits) + base;
+    if (tile == 0 && threadIdx.x == 0) {
+        workspace.group_done[col] = 0;
+        if (col == 0) { *workspace.speculative_finalize_count = 0; }
+    }
 
     if (greedy && !relaxed) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
@@ -136,7 +142,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
     extent        = extent < 0 ? 0 : (extent > k ? k : extent);
-    if (col > extent) { return; }
+    if (col > extent) {
+        pdl_wait();
+        return;
+    }
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;

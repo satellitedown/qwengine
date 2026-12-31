@@ -67,7 +67,10 @@ std::string make_error_body(const ApiError& error) {
     Json rendered     = {{"message", error.message}, {"type", error.type}};
     rendered["param"] = error.param.empty() ? Json(nullptr) : Json(error.param);
     rendered["code"]  = error.code.empty() ? Json(nullptr) : Json(error.code);
-    return Json{{"error", std::move(rendered)}}.dump();
+    // Client-supplied names can be echoed into messages (e.g. unsupported role/model); raw
+    // invalid UTF-8 in a request string must not make the error serialization throw.
+    return Json{{"error", std::move(rendered)}}.dump(
+        -1, ' ', false, Json::error_handler_t::replace);
 }
 
 std::int64_t unix_time_now() {

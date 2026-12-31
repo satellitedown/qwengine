@@ -280,6 +280,7 @@ struct ModelState::VmmBacking {
         }
         if (zero_mapped) {
           CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(ptr), 0, run_bytes));
+          CUDA_CHECK(cudaStreamSynchronize(nullptr));
         }
       }
     } catch (...) {
@@ -546,8 +547,10 @@ void ModelState::grow_capacity(int32_t needed_tokens) {
     mapped_tokens_ = capacity_;
     return;
   }
-  const int32_t target =
-      std::min(capacity_, ((needed_tokens + kGrowStepTokens - 1) / kGrowStepTokens) * kGrowStepTokens);
+  const std::int64_t rounded =
+      ((static_cast<std::int64_t>(needed_tokens) + kGrowStepTokens - 1) / kGrowStepTokens) *
+      kGrowStepTokens;
+  const int32_t target = static_cast<int32_t>(std::min<std::int64_t>(capacity_, rounded));
   const std::size_t page_tok = std::size_t(round_capacity(target));
   vmm_->ensure_position_tokens(pos_regions_, page_tok);
   mapped_tokens_ = target;
@@ -557,8 +560,10 @@ void ModelState::grow_capacity(int32_t needed_tokens) {
 std::size_t ModelState::growth_bytes(int32_t needed_tokens) const {
   if (!vmm_ || needed_tokens <= mapped_tokens_) return 0;
   const int32_t need = std::min(capacity_, needed_tokens);
-  const int32_t target =
-      std::min(capacity_, ((need + kGrowStepTokens - 1) / kGrowStepTokens) * kGrowStepTokens);
+  const std::int64_t rounded =
+      ((static_cast<std::int64_t>(need) + kGrowStepTokens - 1) / kGrowStepTokens) *
+      kGrowStepTokens;
+  const int32_t target = static_cast<int32_t>(std::min<std::int64_t>(capacity_, rounded));
   return vmm_->unmapped_bytes(pos_regions_, std::size_t(round_capacity(target)));
 }
 

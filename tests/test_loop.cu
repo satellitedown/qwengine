@@ -3,8 +3,10 @@
 #include "core/model_dims.h"
 #include "kernels/linear/linear.h"
 #include "kernels/loop/loop_ops.h"
+#include "model/dflash_weights.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
+#include "model/weights.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -13,13 +15,54 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
 
 using namespace qwengine;
 using namespace qwengine::kernels;
+
+std::filesystem::path fixture_root() {
+#ifdef QWENGINE_TEST_FIXTURES_DIR
+    {
+        const std::filesystem::path configured = QWENGINE_TEST_FIXTURES_DIR;
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+#endif
+    if (const char* env = std::getenv("QWENGINE_TEST_FIXTURES_DIR");
+        env != nullptr && env[0] != '\0') {
+        const std::filesystem::path configured(env);
+        std::error_code ec;
+        if (std::filesystem::is_directory(configured, ec)) return configured;
+    }
+    std::error_code ec;
+    const std::filesystem::path beside_source =
+        std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    if (std::filesystem::is_directory(beside_source, ec)) return beside_source;
+    std::filesystem::path dir = std::filesystem::current_path(ec);
+    while (!ec && !dir.empty()) {
+        if (std::filesystem::is_directory(dir / "tests" / "fixtures", ec)) {
+            return dir / "tests" / "fixtures";
+        }
+        const std::filesystem::path parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = parent;
+    }
+    std::fprintf(stderr,
+                 "FAIL: test fixtures directory not found (set QWENGINE_TEST_FIXTURES_DIR)\n");
+    std::exit(1);
+}
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
 
 float bf16_round(float v) { return __bfloat162float(__float2bfloat16(v)); }
 
@@ -290,29 +333,89 @@ void test_state_and_weights(cudaStream_t s) {
     }
     std::printf("PASS test_state_multi_pass\n");
 
-    const std::filesystem::path adapter_dir = "/mnt/data/qwen4/loop-adapter";
-    if (std::filesystem::exists(adapter_dir / "mlx/default_t3/loop_adapter_mlx.safetensors") &&
-        std::filesystem::exists(adapter_dir / "sushi/default_t3/loop_adapter_mlx.safetensors")) {
-        auto w_mlx   = model::LoopWeights::load(adapter_dir / "mlx/default_t3", s);
-        auto w_sushi = model::LoopWeights::load(adapter_dir / "sushi/default_t3", s);
-        if (!w_mlx.loaded() || !w_sushi.loaded() || w_mlx.num_passes() != 3 ||
-            w_mlx.config().entry_rank != 128 || !w_mlx.mixer_for_layer(15) ||
-            !w_mlx.mixer_for_layer(27) || w_mlx.mixer_for_layer(14) != nullptr) {
-            std::fprintf(stderr, "FAIL LoopWeights load metadata\n");
-            std::exit(1);
-        }
-        // Check pre-folded gm_eff matches between mlx (gm_tanh) and sushi (folded gm).
-        std::vector<float> a(dims::kStreamHidden), b(dims::kStreamHidden);
-        CUDA_CHECK(cudaMemcpy(a.data(), w_mlx.entry_pass(1).gm_eff, a.size() * 4, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b.data(), w_sushi.entry_pass(1).gm_eff, b.size() * 4, cudaMemcpyDeviceToHost));
-        float max_diff = 0.0f;
-        for (std::size_t i = 0; i < a.size(); ++i) max_diff = std::max(max_diff, std::abs(a[i] - b[i]));
-        if (max_diff > 1e-6f) {
-            std::fprintf(stderr, "FAIL mlx vs sushi gm_eff mismatch: %g\n", max_diff);
-            std::exit(1);
-        }
-        std::printf("PASS test_loop_weights_real_sidecar (mlx == sushi max_diff=%g)\n", max_diff);
+    // Checked-in synthetic sidecars: tiny ranks (2) keep the fixture small while exercising the
+    // same shapes, metadata, mixer-slot map and mlx/sushi gm_eff equivalence as real adapters.
+    constexpr int32_t kFixtureRank = 2;
+    const std::filesystem::path adapter_dir = fixture_root() / "loop_adapter";
+    const std::filesystem::path mlx_dir     = adapter_dir / "mlx" / "default_t3";
+    const std::filesystem::path sushi_dir   = adapter_dir / "sushi" / "default_t3";
+    if (!std::filesystem::exists(mlx_dir / "loop_adapter_mlx.safetensors") ||
+        !std::filesystem::exists(sushi_dir / "loop_adapter_mlx.safetensors")) {
+        std::fprintf(stderr, "FAIL loop adapter fixture missing under %s\n",
+                     adapter_dir.string().c_str());
+        std::exit(1);
     }
+    auto w_mlx   = model::LoopWeights::load(mlx_dir, s);
+    auto w_sushi = model::LoopWeights::load(sushi_dir, s);
+    if (!w_mlx.loaded() || !w_sushi.loaded() || w_mlx.num_passes() != 3 ||
+        w_mlx.config().entry_rank != kFixtureRank ||
+        w_mlx.config().mixer_rank != kFixtureRank ||
+        !w_mlx.mixer_for_layer(15) || !w_mlx.mixer_for_layer(27) ||
+        w_mlx.mixer_for_layer(14) != nullptr) {
+        std::fprintf(stderr, "FAIL LoopWeights load metadata\n");
+        std::exit(1);
+    }
+    // Check pre-folded gm_eff matches between mlx (gm_tanh) and sushi (folded gm).
+    std::vector<float> a(dims::kStreamHidden), b(dims::kStreamHidden);
+    CUDA_CHECK(cudaMemcpy(a.data(), w_mlx.entry_pass(1).gm_eff, a.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b.data(), w_sushi.entry_pass(1).gm_eff, b.size() * 4, cudaMemcpyDeviceToHost));
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) max_diff = std::max(max_diff, std::abs(a[i] - b[i]));
+    if (max_diff > 1e-6f) {
+        std::fprintf(stderr, "FAIL mlx vs sushi gm_eff mismatch: %g\n", max_diff);
+        std::exit(1);
+    }
+    std::printf("PASS test_loop_weights_fixture (mlx == sushi max_diff=%g)\n", max_diff);
+}
+
+void test_checkpoint_validation(cudaStream_t s) {
+    {
+        model::ModelWeights weights;
+        for (const std::int32_t bad : {-1, static_cast<std::int32_t>(dims::kVocab)}) {
+            bool threw = false;
+            try {
+                weights.build_draft_head({bad}, s);
+            } catch (const std::runtime_error&) { threw = true; }
+            require(threw, "draft vocab id out of range rejected");
+        }
+    }
+
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("qwengine_test_dflash_cfg_" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    require(!ec, "create dflash config temp dir");
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+        }
+    } cleanup{dir};
+    const auto load_bad = [&](std::int32_t mask, const std::string& tids, bool expect_mask) {
+        std::ofstream out(dir / "config.json", std::ios::trunc);
+        out << R"({"hidden_size":2048,"num_hidden_layers":5,"intermediate_size":6144,)"
+            << R"("num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,)"
+            << R"("dflash_config":{"mask_token_id":)" << mask << R"(,"target_layer_ids":)"
+            << tids << "}}";
+        out.close();
+        bool threw = false;
+        try {
+            (void)model::DFlashWeights::load(dir, s);
+        } catch (const std::exception& error) {
+            threw          = true;
+            const std::string message = error.what();
+            require(message.find(expect_mask ? "mask_token_id" : "target_layer_id") !=
+                        std::string::npos,
+                    "dflash config error names the invalid field");
+        }
+        require(threw, "malformed dflash config rejected");
+    };
+    load_bad(-1, "[0,8,16,24,32]", true);
+    load_bad(static_cast<std::int32_t>(dims::kVocab), "[0,8,16,24,32]", true);
+    load_bad(248068, "[0,8,16,24,2147483647]", false);
+    std::printf("PASS test_checkpoint_validation\n");
 }
 
 }  // namespace
@@ -323,6 +426,7 @@ int main() {
     test_workspace_entry(s);
     test_mixer_and_cd(s);
     test_state_and_weights(s);
+    test_checkpoint_validation(s);
     CUDA_CHECK(cudaStreamDestroy(s));
     return 0;
 }

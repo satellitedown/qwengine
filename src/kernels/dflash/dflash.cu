@@ -1,5 +1,6 @@
 #include "kernels/dflash/dflash.h"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
 
 #include "core/device.h"
@@ -556,12 +557,6 @@ __global__ void dflash_qk_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv
 constexpr int kAttnTileKeys   = 16;
 constexpr int kAttnSmemStride = kDflashHeadDim + 8;  // 272 B rows avoid ldmatrix bank conflicts
 
-__device__ __forceinline__ void df_cp_async16_z(void* smem_dst, const void* gmem_src, int bytes) {
-    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 : : "r"(addr), "l"(gmem_src), "r"(bytes));
-}
-
 __device__ __forceinline__ float df_exp2(float x) {
     float y;
     asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
@@ -723,10 +718,12 @@ __launch_bounds__(64, 4) __global__
                 vp = v_block + static_cast<std::int64_t>(b) * kDflashKvDim +
                      kv_h * kDflashHeadDim + load_dim;
             }
-            df_cp_async16_z(s_k[stage] + tk * kAttnSmemStride + load_dim, kp, ok ? 16 : 0);
-            df_cp_async16_z(s_v[stage] + tk * kAttnSmemStride + load_dim, vp, ok ? 16 : 0);
+            cp_async_zfill<16, Cache::cg>(s_k[stage] + tk * kAttnSmemStride + load_dim, kp,
+                                          ok ? 16 : 0);
+            cp_async_zfill<16, Cache::cg>(s_v[stage] + tk * kAttnSmemStride + load_dim, vp,
+                                          ok ? 16 : 0);
         }
-        asm volatile("cp.async.commit_group;\n");
+        cp_commit();
     };
 
     const int num_tiles = (k_end - k_begin + kAttnTileKeys - 1) / kAttnTileKeys;
@@ -736,9 +733,9 @@ __launch_bounds__(64, 4) __global__
         const std::int32_t p0 = k_begin + t * kAttnTileKeys;
         if (t + 1 < num_tiles) {
             issue_tile(stage ^ 1, p0 + kAttnTileKeys);
-            asm volatile("cp.async.wait_group 1;\n");
+            cp_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n");
+            cp_wait<0>();
         }
         __syncthreads();
 

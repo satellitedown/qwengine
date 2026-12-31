@@ -36,6 +36,24 @@ void check(cudaError_t e, const char* what) {
 k::Fp8RowWeight fp8(const Fp8Weight& w) { return {w.codes, w.scales, w.n, w.k, w.is_int8, w.is_h64}; }
 k::Bf16Weight bf16(const Bf16Weight& w) { return {w.data, w.n, w.k}; }
 
+// Destroys events created before a later constructor step throws (the destructor does not run
+// for an object whose constructor fails). Disarmed once construction completes.
+struct EventHandlesGuard {
+    cudaEvent_t** events       = nullptr;
+    int count                  = 0;
+    bool armed                 = true;
+
+    ~EventHandlesGuard() {
+        if (!armed) return;
+        for (int i = 0; i < count; ++i) {
+            if (events[i] && *events[i]) {
+                cudaEventDestroy(*events[i]);
+                *events[i] = nullptr;
+            }
+        }
+    }
+};
+
 }  // namespace
 
 Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
@@ -45,6 +63,9 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     if (ctx_.dense_bf16 && !ctx_.weights->has_bf16()) {
         throw std::invalid_argument("Forward: dense_bf16 requires BF16 weight copies");
     }
+    cudaEvent_t* event_handles[] = {&bg_fork_, &bg_join_, &aux_fork_, &aux_mid_,
+                                    &aux_join_};
+    EventHandlesGuard events_guard{event_handles, 5};
     if (ctx_.bg_stream) {
         check(cudaEventCreateWithFlags(&bg_fork_, cudaEventDisableTiming), "bg fork event");
         check(cudaEventCreateWithFlags(&bg_join_, cudaEventDisableTiming), "bg join event");
@@ -54,14 +75,30 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
         check(cudaEventCreateWithFlags(&aux_mid_, cudaEventDisableTiming), "aux mid event");
         check(cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming), "aux join event");
     }
+    events_guard.armed = false;
 }
 
 Forward::~Forward() {
-    if (bg_fork_) cudaEventDestroy(bg_fork_);
-    if (bg_join_) cudaEventDestroy(bg_join_);
-    if (aux_fork_) cudaEventDestroy(aux_fork_);
-    if (aux_mid_) cudaEventDestroy(aux_mid_);
-    if (aux_join_) cudaEventDestroy(aux_join_);
+    if (bg_fork_) {
+        cudaEventDestroy(bg_fork_);
+        bg_fork_ = nullptr;
+    }
+    if (bg_join_) {
+        cudaEventDestroy(bg_join_);
+        bg_join_ = nullptr;
+    }
+    if (aux_fork_) {
+        cudaEventDestroy(aux_fork_);
+        aux_fork_ = nullptr;
+    }
+    if (aux_mid_) {
+        cudaEventDestroy(aux_mid_);
+        aux_mid_ = nullptr;
+    }
+    if (aux_join_) {
+        cudaEventDestroy(aux_join_);
+        aux_join_ = nullptr;
+    }
 }
 
 cudaStream_t Forward::fork_background(cudaStream_t s) {
@@ -855,10 +892,10 @@ void Forward::mtp_layer_prefill(const float* x_src, const StepIo& io, cudaStream
     dense(ws.mix, T, w.qkv, k::linear_store_bf16(ws.qkv), s);
     dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), s);
     k::qsa_qk_norm_rope_kv_append(st.kv, ws.qkv, w.q_norm.data, w.k_norm.data, io.positions, T, ws.q,
-                                  ws.k, s);
+                                  ws.k, s, io.mrope_pos, io.mrope_ld, io.rope_delta_dev);
     k::indexer_prepare(ws.idx, io.positions, T, w.idx_q_norm.data, w.idx_k_norm.data, st.ring,
-                       st.block_keys, ws.q_idx, s, nullptr, 0, nullptr,
-                       st.idx_keys);
+                       st.block_keys, ws.q_idx, s, io.mrope_pos, io.mrope_ld,
+                       io.rope_delta_dev, st.idx_keys);
 }
 
 void Forward::dflash_context_materialize(int32_t T, const int32_t* pos0_dev,

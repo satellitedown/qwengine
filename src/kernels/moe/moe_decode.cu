@@ -7,8 +7,10 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/kernel_attributes.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
@@ -98,16 +100,6 @@ __device__ __forceinline__ ChunkNvfp4 load_chunk(const std::uint8_t* codes,
     return ch;
 }
 
-__device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
-                                         std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
-                                         std::uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 struct Frag {
     ChunkNvfp4 r0, r1;
     std::uint32_t x[16];
@@ -167,8 +159,10 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
             a[k] = *reinterpret_cast<const std::uint32_t*>(&ca);
             b[k] = *reinterpret_cast<const std::uint32_t*>(&cb);
         }
-        mma_bf16(d, a[0], b[0], a[1], b[1], f.x[4 * w + 0], f.x[4 * w + 1]);
-        mma_bf16(d, a[2], b[2], a[3], b[3], f.x[4 * w + 2], f.x[4 * w + 3]);
+        mma_bf16(d[0], d[1], d[2], d[3], a[0], b[0], a[1], b[1], f.x[4 * w + 0],
+                 f.x[4 * w + 1]);
+        mma_bf16(d[0], d[1], d[2], d[3], a[2], b[2], a[3], b[3], f.x[4 * w + 2],
+                 f.x[4 * w + 3]);
     }
 #else
     // Stream one 32-bit code word (8 weights = 2 MMAs) at a time on Ampere/Ada to avoid keeping
@@ -203,7 +197,8 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
             b0 = *reinterpret_cast<const std::uint32_t*>(&cb0);
             b1 = *reinterpret_cast<const std::uint32_t*>(&cb1);
             const int idx = 2 * w + half;
-            mma_bf16(d, a0, b0, a1, b1, f.x[2 * idx], f.x[2 * idx + 1]);
+            mma_bf16(d[0], d[1], d[2], d[3], a0, b0, a1, b1, f.x[2 * idx],
+                     f.x[2 * idx + 1]);
         }
     }
 #endif
@@ -970,9 +965,7 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
             "moe_down_combine_grouped: null pointer");
     constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR>;
     const std::size_t smem = grouped_ybuf_bytes(T);
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T)));
-    CUDA_CHECK(attr);
+    ensure_dynamic_smem(kernel, int(grouped_ybuf_bytes(GMAX_T)));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(H / TILE);
     cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);
