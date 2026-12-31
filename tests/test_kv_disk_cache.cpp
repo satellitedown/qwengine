@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -159,7 +160,8 @@ try {
         require(store.disk_entry_count() == 2, "two entries saved");
     }
 
-    // Drop a stale .tmp file and a truncated .qwkv file to test crash resilience.
+    // Drop a stale .tmp file, a truncated .qwkv file, and a recognizable v2 snapshot to test
+    // crash resilience and upgrade cleanup.
     {
         std::ofstream tmp(dir / "stale.qwkv.tmp.99", std::ios::binary);
         tmp << "partial";
@@ -168,6 +170,15 @@ try {
         std::ofstream bad(dir / "corrupt.qwkv", std::ios::binary);
         bad << "QWKVC001truncated";
     }
+    const fs::path v2_path = dir / "legacy_v2.qwkv";
+    {
+        std::array<char, 128> header{};
+        std::memcpy(header.data(), "QWKVC001", 8);
+        const std::uint32_t version = 2;
+        std::memcpy(header.data() + 8, &version, sizeof(version));
+        std::ofstream old(v2_path, std::ios::binary);
+        old.write(header.data(), static_cast<std::streamsize>(header.size()));
+    }
 
     // 2. Restart: reload into fresh SessionStore, verify deepest match, exact prompt hit, and payload.
     {
@@ -175,6 +186,7 @@ try {
         reloaded.enable_disk_cache(make_cfg(dir));
         require(reloaded.disk_entry_count() == 2, "reloaded 2 valid entries");
         require(!fs::exists(dir / "stale.qwkv.tmp.99"), "stale tmp removed on startup");
+        require(!fs::exists(v2_path), "obsolete v2 snapshot reclaimed on startup");
 
         // Exact prompt of length 601 (lcp=601 -> limit=600 -> hits pos=600).
         std::vector<std::int32_t> exact_601(tok_a.begin(), tok_a.begin() + 601);
@@ -285,6 +297,12 @@ try {
         require(reader.disk_entry_count() == 0, "payload-corrupted entry erased");
         require(reader.disk_bytes() == 0, "payload-corrupted bytes released");
         require(!fs::exists(entry_path), "payload-corrupted file removed from disk");
+        require(!reader.find_best_disk(toks).has_value(),
+                "rejected payload leaves no stale disk match");
+        require(reader.save_disk_raw(300, io::NgramHistory{7, 8}, toks, pay),
+                "replacement snapshot can be saved after corruption discard");
+        require(reader.disk_entry_count() == 1 && reader.has_disk_prefix(toks, 300),
+                "replacement snapshot is indexed");
     }
 
     // 6. LRU eviction under tight max_bytes cap.

@@ -144,10 +144,27 @@ StopPolicy merge_stop_policy(const Tokenizer& tokenizer, const StopPolicy& calle
     }
     for (const TokenId token : caller.token_ids) { append_token(token); }
 
+    constexpr std::size_t kMaxStopStringBytes = 4096;
+    constexpr std::size_t kMaxStopStrings     = 256;
+    if (caller.strings.size() > kMaxStopStrings) {
+        throw std::invalid_argument("too many stop strings (maximum " +
+                                    std::to_string(kMaxStopStrings) + ")");
+    }
     result.strings.reserve(caller.strings.size());
     for (const StopString& stop : caller.strings) {
         if (stop.text.empty()) { throw std::invalid_argument("stop string must not be empty"); }
-        (void)unicode_internal::utf8_codepoints(stop.text, "stop string");
+        if (stop.text.size() > kMaxStopStringBytes) {
+            throw std::invalid_argument("stop string exceeds " +
+                                        std::to_string(kMaxStopStringBytes) + " bytes");
+        }
+        // Validate UTF-8 without materializing one CodepointSpan per codepoint.
+        for (std::size_t offset = 0; offset < stop.text.size();) {
+            offset += unicode_internal::utf8_codepoint_at(stop.text, offset, "stop string").length;
+        }
+        if (result.strings.size() >= kMaxStopStrings) {
+            throw std::invalid_argument("too many distinct stop strings (maximum " +
+                                        std::to_string(kMaxStopStrings) + ")");
+        }
         const auto duplicate = std::find_if(
             result.strings.begin(), result.strings.end(), [&](const StopString& existing) {
                 return existing.text == stop.text && existing.channel == stop.channel &&
@@ -460,10 +477,9 @@ public:
         return chat_template->render(input.messages, render_options(input.options), control);
     }
 
-    std::vector<TokenId> encode(const RenderedChat& rendered, std::size_t max_tokens) const {
-        BoundaryEncodedText encoded = tokenizer->encode_with_boundaries(
+    BoundaryEncodedText encode(const RenderedChat& rendered, std::size_t max_tokens) const {
+        return tokenizer->encode_with_boundaries(
             rendered.text, {}, EncodeOptions{.max_tokens = max_tokens}, rendered.literal_spans);
-        return std::vector<TokenId>(encoded.input_ids.begin(), encoded.input_ids.end());
     }
 
     std::string tokenizer_json;
@@ -495,13 +511,16 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     result.tool_call_output = build_tool_call_output_contract(input.options.tool_jsons,
                                                               !input.options.tool_jsons.empty());
 
-    // Collect any image URLs in message order and preprocess them on the caller thread.
-    std::vector<ProcessedImage> processed_images;
+    // Validate image headers and count their token budget before decoding or patchifying any
+    // image. Over-context requests then fail before allocating up to hundreds of MiB per image.
+    std::vector<std::string> image_urls;
+    std::vector<std::int32_t> image_token_counts;
     for (const auto& msg : input.messages) {
         for (const auto& part : msg.parts) {
             if (part.kind == MessagePart::Kind::ImageUrl) {
                 check_preparation_control(control, "image preprocessing");
-                processed_images.push_back(process_image_url(part.image_url));
+                image_urls.push_back(part.image_url);
+                image_token_counts.push_back(count_image_tokens(part.image_url, ImageProcessOptions{}));
             }
         }
     }
@@ -509,21 +528,52 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
     result.starts_in_reasoning = rendered.starts_in_reasoning;
-    std::vector<TokenId> raw_ids =
+    BoundaryEncodedText encoded =
         impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     check_preparation_control(control, "tokenization");
+    std::vector<TokenId> raw_ids(encoded.input_ids.begin(), encoded.input_ids.end());
+    if (encoded.token_limit_reached) {
+        throw_context_length_exceeded(
+            std::max<std::size_t>(raw_ids.size(), static_cast<std::size_t>(impl_->max_context) + 1U),
+            impl_->max_context);
+    }
 
-    if (processed_images.empty()) {
+    if (image_urls.empty()) {
         result.token_ids = std::move(raw_ids);
         if (result.token_ids.size() > impl_->max_context) {
             throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
         }
     } else {
         // Expand each template-emitted <|image_pad|> (248056) into (grid_h/2)*(grid_w/2) copies.
-        std::size_t total_extra = 0;
-        for (const auto& img : processed_images) {
-            total_extra += static_cast<std::size_t>(std::max<std::int32_t>(0, img.num_tokens() - 1));
+        std::size_t expanded_size = 0;
+        std::size_t check_idx     = 0;
+        for (const TokenId tok : raw_ids) {
+            if (tok == dims::kImagePadToken) {
+                if (check_idx >= image_urls.size()) {
+                    throw std::invalid_argument(
+                        "prompt contains more <|image_pad|> placeholders than image parts");
+                }
+                expanded_size += static_cast<std::size_t>(image_token_counts[check_idx]);
+                ++check_idx;
+            } else {
+                ++expanded_size;
+            }
+            if (expanded_size > impl_->max_context) {
+                throw_context_length_exceeded(expanded_size, impl_->max_context);
+            }
         }
+        if (check_idx != image_urls.size()) {
+            throw std::invalid_argument(
+                "chat template did not emit <|image_pad|> for every image part");
+        }
+
+        std::vector<ProcessedImage> processed_images;
+        processed_images.reserve(image_urls.size());
+        for (const std::string& url : image_urls) {
+            check_preparation_control(control, "image preprocessing");
+            processed_images.push_back(process_image_url(url));
+        }
+        const std::size_t total_extra = expanded_size - raw_ids.size();
         std::vector<TokenId> expanded;
         expanded.reserve(raw_ids.size() + total_extra);
         result.images.reserve(processed_images.size());
@@ -623,7 +673,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
     RenderedChat rendered = impl_->render(input, control);
     const std::vector<TokenId> raw_ids =
-        impl_->encode(rendered, std::numeric_limits<std::size_t>::max());
+        impl_->encode(rendered, std::numeric_limits<std::size_t>::max()).input_ids;
     check_preparation_control(control, "tokenization");
 
     std::size_t total   = 0;

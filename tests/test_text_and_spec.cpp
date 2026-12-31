@@ -12,13 +12,18 @@
 #include "text/frontend.h"
 #include "text/output_session.h"
 #include "text/prompt_lookup.h"
+#include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1110,6 +1115,126 @@ void test_anthropic_tool_result_images() {
     std::cout << "  anthropic tool_result images ok\n";
 }
 
+void test_prompt_lookup_new_request_reset() {
+    text::PromptLookup lookup;
+    lookup.set_history_enabled(false);
+    std::vector<TokenId> context(32);
+    std::iota(context.begin(), context.end(), 1000);
+    std::array<TokenId, 4> out{};
+    (void)lookup.propose(context, out);
+    // A shorter sequence whose indexed length matches the old index must not self-propose after
+    // the engine starts a new request on the slot.
+    std::vector<TokenId> shorter(context.begin(), context.end() - 1);
+    lookup.reset_context();
+    std::array<TokenId, 4> fresh{};
+    require(lookup.propose(shorter, fresh) == 0, "reset_context drops the previous request index");
+    std::cout << "  prompt_lookup request reset ok\n";
+}
+
+void test_tokenizer_long_word_limit() {
+    const std::filesystem::path dir = fixture_path("tokenizer");
+    const auto read = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        require(static_cast<bool>(in), "read tokenizer fixture");
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string tokenizer_json        = read(dir / "tokenizer.json");
+    const std::string tokenizer_config_json = read(dir / "tokenizer_config.json");
+    const std::string generation_config     = read(dir / "generation_config.json");
+    text::Tokenizer tokenizer(text::TokenizerResources{tokenizer_json, tokenizer_config_json,
+                                                       generation_config});
+    const std::string huge_word(2'000'000, 'a');
+    const auto encoded = tokenizer.encode_with_boundaries(
+        huge_word, {}, text::EncodeOptions{.max_tokens = 64});
+    require(encoded.token_limit_reached, "long word reports token-limit truncation");
+    require(encoded.input_ids.empty(), "long word rejected before allocating BPE nodes");
+    std::cout << "  tokenizer huge word guard ok\n";
+}
+
+void test_prepare_image_budget_preflight() {
+    auto fe = text::Frontend::load(fixture_path("tokenizer"), text::FrontendOptions{{}, 4096});
+    PromptInput input;
+    ChatMessage message;
+    message.role = ChatRole::User;
+    message.parts.push_back(MessagePart{.kind = MessagePart::Kind::ImageUrl,
+                                        .image_url =
+                                            "data:image/png;base64,"
+                                            "iVBORw0KGgoAAAANSUhEUgAACAAAAAgACAIAAAA9xURnAAAAEUlEQVRu"
+                                            "b3QtYS16bGliLXN0cmVhbQ2CzCQAAAAASUVORK5CYII="});
+    input.messages.push_back(std::move(message));
+    bool context_exceeded = false;
+    try {
+        (void)fe.prepare(input);
+    } catch (const RequestError& error) {
+        context_exceeded = error.kind() == RequestErrorKind::ContextLengthExceeded;
+    }
+    require(context_exceeded,
+            "over-context image rejected before decoding its pixel payload");
+
+    PromptInput valid;
+    ChatMessage valid_message;
+    valid_message.role = ChatRole::User;
+    valid_message.parts.push_back(
+        MessagePart{.kind = MessagePart::Kind::ImageUrl,
+                    .image_url =
+                        "data:image/webp;base64,"
+                        "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoIAAYAAUAmJaACdLoB+AADsAD+8ut//NgVz"
+                        "XPv9//S4P0uD9Lg/9KQAAA="});
+    valid.messages.push_back(std::move(valid_message));
+    const auto prepared = fe.prepare(valid);
+    require(prepared.images.size() == 1 && prepared.images[0].token_count > 0,
+            "valid image prompt prepares through preflight");
+    require(fe.count_tokens(valid) == prepared.token_ids.size(),
+            "count_tokens agrees with prepared image prompt");
+    std::cout << "  prepare image budget preflight ok\n";
+}
+
+void test_anthropic_extract_json_budget() {
+    serve::GenerationOutcome outcome;
+    outcome.text = std::string(200'000, '{');
+    const std::string body = serve::make_anthropic_message_response(
+        "msg_test", "qwen4", outcome, std::string("{}"));
+    const auto parsed = nlohmann::json::parse(body);
+    require(parsed.at("content").at(0).at("text") == outcome.text,
+            "unbalanced JSON-heavy output falls back without a quadratic scan");
+    std::cout << "  anthropic extract_json budget ok\n";
+}
+
+void test_openai_stream_timings_without_observation() {
+    serve::OpenAIChatResponseIdentity identity{"chatcmpl-test", "model", 1};
+    serve::OpenAIChatStream stream(std::move(identity), /*include_usage=*/false,
+                                   /*timings_per_token=*/true, /*return_progress=*/false);
+    (void)stream.start();
+    qwengine::GenerationStart start;
+    start.prompt.prompt_tokens = 3;
+    stream.note_start(start);
+    const std::string first = stream.content_delta("a");
+    require(first.find("\"content\":\"a\"") != std::string::npos,
+            "delta before first timing observation still renders");
+    stream.note_timing(qwengine::GenerationTimingObservation{1, 10, 20});
+    const std::string second = stream.content_delta("b");
+    require(second.find("\"timings\"") != std::string::npos,
+            "delta after timing observation includes timings");
+    std::cout << "  openai stream timings without observation ok\n";
+}
+
+void test_stop_string_limits() {
+    auto fe = text::Frontend::load(fixture_path("tokenizer"), text::FrontendOptions{{}, 4096});
+    PromptInput input;
+    input.messages.push_back({ChatRole::User, "hi"});
+    const auto prepared = fe.prepare(input);
+    StopPolicy too_long;
+    too_long.strings.push_back(StopString{.text = std::string(5000, 'x')});
+    bool threw = false;
+    try {
+        (void)fe.make_output_session(prepared, too_long);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "oversized stop string rejected");
+    std::cout << "  stop string limits ok\n";
+}
+
 void test_count_tokens_webp_validation() {
     auto fe = text::Frontend::load(fixture_path("tokenizer"), text::FrontendOptions{{}, 8192});
     const auto prompt_for = [](std::string url) {
@@ -1164,10 +1289,16 @@ int main() {
     test_allow_strict_tools();
     test_kv_disk_cache_opt_out();
     test_anthropic_tool_result_images();
+    test_anthropic_extract_json_budget();
     test_tool_call_parser_recovery();
     test_tool_call_null_argument();
     test_mrope_delta_tracking();
     test_cors_preflight_headers();
+    test_prompt_lookup_new_request_reset();
+    test_tokenizer_long_word_limit();
+    test_prepare_image_budget_preflight();
+    test_openai_stream_timings_without_observation();
+    test_stop_string_limits();
     test_qwen4_frontend();
     test_count_tokens_webp_validation();
     std::cout << "PASS\n";

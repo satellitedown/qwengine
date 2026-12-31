@@ -687,9 +687,12 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         std::filesystem::file_time_type mtime;
     };
     std::vector<Loaded> loaded;
-
-    for (const auto& dirent : std::filesystem::directory_iterator(cfg.dir, ec)) {
-        if (!dirent.is_regular_file(ec)) continue;
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(cfg.dir, iter_ec), end; !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        const std::filesystem::directory_entry& dirent = *it;
+        std::error_code ec;
+        if (!dirent.is_regular_file(ec) || ec) continue;
         const std::filesystem::path p = dirent.path();
         const std::string fname       = p.filename().string();
         if (fname.find(".qwkv.tmp") != std::string::npos) {
@@ -721,8 +724,19 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         std::ifstream ifs(p, std::ios::binary);
         DiskHeader hdr{};
         if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
-        if (std::memcmp(hdr.magic, kDiskMagic, sizeof(kDiskMagic)) != 0 ||
-            hdr.version != kDiskVersion) {
+        if (std::memcmp(hdr.magic, kDiskMagic, sizeof(kDiskMagic)) != 0) continue;
+        if (hdr.version != kDiskVersion) {
+            // v2 snapshots cannot be used by v3 and would otherwise sit outside the disk cap
+            // indefinitely after an upgrade. Reclaim recognizable older versions on scan.
+            if (hdr.version < kDiskVersion) {
+                ifs.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(p, rm_ec);
+                if (rm_ec && rm_ec != std::errc::no_such_file_or_directory) {
+                    spdlog::warn("disk KV cache failed to remove obsolete {}: {}", fname,
+                                 rm_ec.message());
+                }
+            }
             continue;
         }
         if (hdr.fingerprint != cfg.fingerprint || hdr.flags != expect_flags ||
@@ -788,7 +802,13 @@ void SessionStore::enable_disk_cache(const DiskCacheConfig& cfg) {
         de.tokens         = std::move(tokens);
         de.vision         = std::move(vision);
         const auto mtime  = dirent.last_write_time(ec);
+        if (ec) continue;
         loaded.push_back(Loaded{std::move(de), mtime});
+    }
+    if (iter_ec) {
+        spdlog::warn("disk KV cache disabled: directory scan of {} stopped: {}", cfg.dir.string(),
+                     iter_ec.message());
+        return;
     }
 
     // Order oldest-first so LRU clocks mirror on-disk recency.

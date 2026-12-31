@@ -320,9 +320,9 @@ void OpenAIChatStream::note_timing(const qwengine::GenerationTimingObservation& 
 
 Json OpenAIChatStream::live_timings_json() const {
     if (!timings_per_token_) { return nullptr; }
-    if (!live_timing_ || !admitted_) {
-        throw std::logic_error("OpenAI Chat output has no committed timing observation");
-    }
+    // A terminal-only or cancelled stream may end before any timing observation arrives; omit
+    // the field on that delta instead of aborting the response.
+    if (!live_timing_ || !admitted_) { return nullptr; }
     return timings_json(observation_timings(prompt_tokens_, cached_tokens_, *live_timing_));
 }
 

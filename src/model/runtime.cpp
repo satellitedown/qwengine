@@ -266,6 +266,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wopt.read_threads       = options_.read_threads;
         wopt.embed_vram_reserve = post_dflash_reserve + est_dflash_bytes + est_vision_bytes;
         weights_                = ModelWeights::load(sf, stream_, wopt);
+        if (options_.mtp && !weights_.has_mtp()) {
+            throw StartupError(
+                "MTP is enabled but the checkpoint has no MTP weights (mtp.fc_embedding.weight); "
+                "use --spec none for a checkpoint without an MTP head");
+        }
         if (options_.enable_vision) {
             vision_encoder_ = VisionEncoder::try_load(sf, stream_);
         }

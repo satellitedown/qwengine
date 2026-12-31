@@ -83,6 +83,28 @@ void test_openai_error_bodies() {
     }
 }
 
+void test_error_bodies_invalid_utf8() {
+    const std::string invalid = std::string("model '") + static_cast<char>(0xFF) + "' not found";
+    {
+        httplib::Response response;
+        write_openai_error(response,
+                           make_error(404, "invalid_request_error", invalid, "model",
+                                      "model_not_found"));
+        const auto body = parse_body(response);
+        require(body.at("error").at("message").get<std::string>().find("not found") !=
+                    std::string::npos,
+                "OpenAI error body renders invalid UTF-8 without throwing");
+    }
+    {
+        const std::string body = make_anthropic_error_body(
+            make_error(400, "invalid_request_error", invalid));
+        const auto parsed = nlohmann::json::parse(body);
+        require(parsed.at("error").at("message").get<std::string>().find("not found") !=
+                    std::string::npos,
+                "Anthropic error body renders invalid UTF-8 without throwing");
+    }
+}
+
 void test_anthropic_error_bodies() {
     const auto body_for_status = [](int status) {
         httplib::Response response;
@@ -563,6 +585,7 @@ int main()
 try {
     std::cout << "[test_http_server]\n";
     test_openai_error_bodies();
+    test_error_bodies_invalid_utf8();
     test_anthropic_error_bodies();
     test_request_id_and_cors_helpers();
     test_unrendered_http_errors();

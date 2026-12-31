@@ -156,6 +156,17 @@ void PromptLookup::index_until(std::span<const TokenId> context, std::size_t end
     }
 }
 
+void PromptLookup::reset_context() noexcept {
+    for (WindowTable& table : tables_) { table.clear(); }
+    estimates_ = {};
+    indexed_   = 0;
+    indexed_last_ = 0;
+    proposal_.clear();
+    proposal_source_ = ProposalSource::None;
+    proposal_window_ = -1;
+    proposal_match_  = 0;
+}
+
 void PromptLookup::swap_context(ContextIndex& other) noexcept {
     std::swap(tables_, other.tables_);
     std::swap(estimates_, other.estimates_);

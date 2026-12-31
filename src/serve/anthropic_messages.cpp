@@ -294,12 +294,18 @@ void parse_sampling(const Json& body, GenerationRequest& out) {
 
 // First complete JSON object/array in `text` (the model may wrap it in prose or a code fence).
 std::string extract_json(const std::string& text) {
+    // An unbalanced brace-heavy generation would otherwise make every start rescan to the end.
+    // Bound total inspection work; returning the untouched text is the same fallback as no
+    // complete JSON candidate.
+    std::size_t budget = std::size_t{1} << 20;
     for (std::size_t start = 0; start < text.size(); ++start) {
         if (text[start] != '{' && text[start] != '[') { continue; }
         int depth      = 0;
         bool in_string = false;
         bool escaped   = false;
         for (std::size_t i = start; i < text.size(); ++i) {
+            if (budget == 0) { return text; }
+            --budget;
             const char c = text[i];
             if (in_string) {
                 if (escaped) { escaped = false; }
@@ -410,7 +416,8 @@ std::string make_anthropic_error_body(const ApiError& error) {
     else if (error.status == 503) { type = "overloaded_error"; }
     else if (error.status >= 500) { type = "api_error"; }
     else { type = "invalid_request_error"; }
-    return nlohmann::json{{"type", "error"}, {"error", {{"type", type}, {"message", error.message}}}}.dump();
+    return nlohmann::json{{"type", "error"}, {"error", {{"type", type}, {"message", error.message}}}}
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string make_anthropic_message_response(const std::string& id, const std::string& model,

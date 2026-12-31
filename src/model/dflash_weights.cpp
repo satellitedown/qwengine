@@ -53,11 +53,15 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
                                  std::to_string(tids.size()));
     }
     for (int i = 0; i < kernels::kDflashNumTaps; ++i) {
-        if (tids[std::size_t(i)] < 0 || tids[std::size_t(i)] + 1 >= dims::kLayers) {
+        if (tids[std::size_t(i)] < 0 || tids[std::size_t(i)] >= dims::kLayers - 1) {
             throw std::runtime_error("dflash: target_layer_id out of range: " +
                                      std::to_string(tids[std::size_t(i)]));
         }
         c.target_layer_ids[std::size_t(i)] = tids[std::size_t(i)];
+    }
+    if (c.mask_token_id < 0 || c.mask_token_id >= static_cast<std::int32_t>(dims::kVocab)) {
+        throw std::runtime_error("dflash: mask_token_id out of range: " +
+                                 std::to_string(c.mask_token_id));
     }
 
     auto expect = [](std::int64_t got, std::int64_t want, const char* name) {

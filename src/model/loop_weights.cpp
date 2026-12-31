@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -203,12 +204,18 @@ LoopWeights LoopWeights::load(const std::filesystem::path& loop_dir, cudaStream_
     if (ea_t.shape.size() != 2 || ea_t.shape[0] != 2 * dims::kStreamHidden) {
         throw std::runtime_error("loop: unexpected workspace_entry.entry_a_t shape");
     }
+    if (ea_t.shape[1] <= 0 || ea_t.shape[1] > std::numeric_limits<std::int32_t>::max()) {
+        throw std::runtime_error("loop: invalid entry_rank " + std::to_string(ea_t.shape[1]));
+    }
     c.entry_rank = static_cast<std::int32_t>(ea_t.shape[1]);
 
     if (!c.mixer_layers.empty()) {
         const auto& ma_t = sf.at("mixer." + std::to_string(c.mixer_layers.front()) + ".mix_a_t");
         if (ma_t.shape.size() != 2 || ma_t.shape[0] != dims::kStreamHidden) {
             throw std::runtime_error("loop: unexpected mixer mix_a_t shape");
+        }
+        if (ma_t.shape[1] <= 0 || ma_t.shape[1] > std::numeric_limits<std::int32_t>::max()) {
+            throw std::runtime_error("loop: invalid mixer_rank " + std::to_string(ma_t.shape[1]));
         }
         c.mixer_rank = static_cast<std::int32_t>(ma_t.shape[1]);
     }

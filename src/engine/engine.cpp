@@ -1226,6 +1226,9 @@ std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
     std::int32_t reused = 0;
     if (use_disk) {
         reused = sessions_->restore_disk(*rt_, disk_match->id, nullptr, &linear);
+        // A rejected snapshot is deleted by restore_disk; do not let its old position suppress
+        // capturing a replacement checkpoint for this prompt.
+        if (reused == 0 && out_disk_pos != nullptr) *out_disk_pos = 0;
     }
     if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
         reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position, nullptr,
@@ -1363,6 +1366,7 @@ void Engine::Impl::process(RequestState& rq) {
         rt_->bind_slot(chosen);
         runner_->bind_slot(chosen);
         bind_lookup(chosen);
+        lookup_.reset_context();
         auto& sc       = slot_ctx_[static_cast<std::size_t>(chosen)];
         sc.last_use    = ++slot_clock_;
         seq_           = std::move(sc.seq);
@@ -1450,10 +1454,11 @@ void Engine::Impl::process(RequestState& rq) {
     const auto feed = [&](std::span<const TokenId> tokens) {
         const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
         text::OutputDecision decision = session.preview_model(tokens, remaining, limit_reason);
-        publish(session.commit_preview());
+        text::PublishedOutput output  = session.commit_preview();
         generated.insert(generated.end(), tokens.begin(),
                          tokens.begin() + static_cast<std::ptrdiff_t>(decision.accepted_tokens));
         push_timing();
+        publish(std::move(output));
         return decision;
     };
 
@@ -1622,9 +1627,10 @@ void Engine::Impl::process(RequestState& rq) {
                 seq_.insert(seq_.end(), control.begin(), control.end());
                 const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
                 decision             = session.preview_control(control, remaining);
-                publish(session.commit_preview());
+                text::PublishedOutput output = session.commit_preview();
                 generated.insert(generated.end(), control.begin(), control.end());
                 push_timing();
+                publish(std::move(output));
                 anchor        = control.back();
                 mtp_available = 0;
                 continue;
@@ -1898,10 +1904,11 @@ struct Engine::Impl::ActiveRequest {
     text::OutputDecision feed(std::span<const TokenId> tokens) {
         const auto remaining = static_cast<std::uint32_t>(effective - generated.size());
         text::OutputDecision d = session->preview_model(tokens, remaining, limit_reason);
-        publish(session->commit_preview());
+        text::PublishedOutput output = session->commit_preview();
         generated.insert(generated.end(), tokens.begin(),
                          tokens.begin() + static_cast<std::ptrdiff_t>(d.accepted_tokens));
         push_timing();
+        publish(std::move(output));
         return d;
     }
 
@@ -2002,6 +2009,8 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     ar->slot    = chosen;
     active_engine_slot_ = chosen;
     active_linear_      = sc.linear.get();
+    bind_lookup(chosen);
+    lookup_.reset_context();
 
     std::int32_t reused   = 0;
     std::int32_t disk_pos = 0;
@@ -2650,9 +2659,10 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
         sc.seq.insert(sc.seq.end(), control.begin(), control.end());
         const auto remaining = static_cast<std::uint32_t>(ar.effective - ar.generated.size());
         ar.decision          = ar.session->preview_control(control, remaining);
-        ar.publish(ar.session->commit_preview());
+        text::PublishedOutput output = ar.session->commit_preview();
         ar.generated.insert(ar.generated.end(), control.begin(), control.end());
         ar.push_timing();
+        ar.publish(std::move(output));
         ar.anchor        = control.back();
         ar.mtp_available = 0;
         if (ar.decision.finished()) {

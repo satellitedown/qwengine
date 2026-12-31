@@ -126,6 +126,7 @@ struct TokenBoundaryResult {
 struct BoundaryEncodedText {
     std::vector<int> input_ids;
     std::vector<TokenBoundaryResult> boundaries;
+    bool token_limit_reached = false;
 };
 
 class Tokenizer {
@@ -163,6 +164,7 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
+    std::size_t max_token_bytes_ = 1;
     bool normalize_nfc_ = true;
     bool ignore_merges_ = false;
 };

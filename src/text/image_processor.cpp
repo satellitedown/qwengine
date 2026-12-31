@@ -441,12 +441,15 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     };
     struct CacheEntry {
         CacheKey key;
+        std::size_t bytes = 0;
         std::shared_ptr<const ProcessedImage> img;
     };
     static std::mutex cache_mu;
     static std::list<CacheEntry> cache_lru;
     static std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cache_map;
+    static std::size_t cache_bytes = 0;
     static constexpr std::size_t kMaxCachedImages = 16;
+    static constexpr std::size_t kMaxCachedBytes  = 64ULL << 20;
 
     const CacheKey ckey{content_hash,      size,
                         options.min_pixels, options.max_pixels,
@@ -538,13 +541,21 @@ ProcessedImage process_image_bytes(const uint8_t* data, std::size_t size,
     {
         std::lock_guard lock(cache_mu);
         auto it = cache_map.find(ckey);
+        const std::size_t entry_bytes = out.patches_bf16.size() * sizeof(std::uint16_t);
         if (it == cache_map.end()) {
-            while (cache_lru.size() >= kMaxCachedImages) {
-                cache_map.erase(cache_lru.back().key);
-                cache_lru.pop_back();
+            if (entry_bytes <= kMaxCachedBytes) {
+                while (!cache_lru.empty() &&
+                       (cache_lru.size() >= kMaxCachedImages ||
+                        cache_bytes + entry_bytes > kMaxCachedBytes)) {
+                    cache_bytes -= cache_lru.back().bytes;
+                    cache_map.erase(cache_lru.back().key);
+                    cache_lru.pop_back();
+                }
+                cache_lru.push_front(CacheEntry{
+                    ckey, entry_bytes, std::make_shared<const ProcessedImage>(out)});
+                cache_map[ckey] = cache_lru.begin();
+                cache_bytes += entry_bytes;
             }
-            cache_lru.push_front(CacheEntry{ckey, std::make_shared<const ProcessedImage>(out)});
-            cache_map[ckey] = cache_lru.begin();
         }
     }
     return out;
