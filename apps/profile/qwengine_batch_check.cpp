@@ -55,6 +55,22 @@ using namespace qwengine;
 using namespace qwengine::model;
 namespace k = qwengine::kernels;
 
+// CUPTI reports CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL with the newest kernel record of the
+// installed toolkit; the struct is append-only, so the matching version must be selected.
+#if QWENGINE_HAVE_CUPTI
+#if CUDART_VERSION >= 13040
+using ActivityKernel = CUpti_ActivityKernel13;
+#elif CUDART_VERSION >= 13030
+using ActivityKernel = CUpti_ActivityKernel12;
+#elif CUDART_VERSION >= 13010
+using ActivityKernel = CUpti_ActivityKernel11;
+#elif CUDART_VERSION >= 13000
+using ActivityKernel = CUpti_ActivityKernel10;
+#else
+using ActivityKernel = CUpti_ActivityKernel9;
+#endif
+#endif
+
 // --profile: CUPTI kernel activity (concurrent-kernel records, graph launches included).
 namespace prof {
 struct Rec {
@@ -85,7 +101,7 @@ void CUPTIAPI buffer_completed(CUcontext, uint32_t, uint8_t* buf, size_t, size_t
       continue;
     }
     if (r->kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL && r->kind != CUPTI_ACTIVITY_KIND_KERNEL) continue;
-    const auto* kr = reinterpret_cast<const CUpti_ActivityKernel13*>(r);
+    const auto* kr = reinterpret_cast<const ActivityKernel*>(r);
     g_recs.push_back({kr->name != nullptr ? kr->name : "?", kr->start, kr->end, kr->streamId});
   }
   std::free(buf);

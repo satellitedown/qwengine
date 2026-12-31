@@ -16,6 +16,7 @@
 #include <random>
 #include <vector>
 
+using namespace qwengine;
 namespace k = qwengine::kernels;
 constexpr int kN = 16;
 
