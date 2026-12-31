@@ -373,6 +373,12 @@ void test_malformed_headers(const fs::path& dir) {
                 "outside the data region", "reversed offsets rejected");
     expect_fail(R"({"t":{"dtype":"U8","shape":[1],"data_offsets":[4,5]}})", "0123",
                 "outside the data region", "offset at EOF with non-empty range rejected");
+
+    // Overlapping tensor ranges inside the data region.
+    expect_fail(
+        R"({"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},)"
+        R"("b":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}})",
+        "0123", "overlap", "overlapping tensor data_offsets rejected");
 }
 
 void test_model_single_and_overlay(const fs::path& dir) {
