@@ -19,13 +19,28 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
     if(_qw_smi_rc EQUAL 0)
       string(REGEX REPLACE "\n.*" "" _qw_gpu_cap "${_qw_gpu_cap}")
       string(STRIP "${_qw_gpu_cap}" _qw_gpu_cap)
-      if(_qw_gpu_cap STREQUAL "12.1")
-        set(_qw_default_arch 121a)
+      if(_qw_gpu_cap STREQUAL "8.0")
+        set(_qw_default_arch 80)
+      elseif(_qw_gpu_cap STREQUAL "8.6")
+        set(_qw_default_arch 86)
+      elseif(_qw_gpu_cap STREQUAL "8.9")
+        set(_qw_default_arch 89)
+      elseif(_qw_gpu_cap STREQUAL "9.0")
+        set(_qw_default_arch 90)
+      elseif(_qw_gpu_cap STREQUAL "10.0")
+        set(_qw_default_arch 100)
       elseif(_qw_gpu_cap STREQUAL "12.0")
         set(_qw_default_arch 120a)
+      elseif(_qw_gpu_cap STREQUAL "12.1")
+        set(_qw_default_arch 121a)
+      else()
+        message(WARNING
+          "nvidia-smi reported unsupported compute capability '${_qw_gpu_cap}'; defaulting to 120a. "
+          "Set CMAKE_CUDA_ARCHITECTURES explicitly.")
       endif()
     endif()
   endif()
+  message(STATUS "qwengine: auto-selected CMAKE_CUDA_ARCHITECTURES=${_qw_default_arch}")
   set(CMAKE_CUDA_ARCHITECTURES "${_qw_default_arch}" CACHE STRING "CUDA architectures to build")
 endif()
 
@@ -59,6 +74,7 @@ add_compile_definitions(
 
 option(QWENGINE_BUILD_TESTS "Build qwengine tests" OFF)
 option(QWENGINE_BUILD_BENCH "Build qwengine-bench" ON)
+option(QWENGINE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,6 +91,29 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
 endif()
 
 include(cmake/Dependencies.cmake)
+
+# First-party warnings. Third-party targets are added by Dependencies.cmake above, so options set
+# here reach only the project's own sources.
+if(MSVC)
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:/W4>
+    "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler=/W4>")
+  if(QWENGINE_WARNINGS_AS_ERRORS)
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:C,CXX>:/WX>
+      "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler=/WX>")
+  endif()
+else()
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:-Wall>
+    $<$<COMPILE_LANGUAGE:C,CXX>:-Wextra>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+  if(QWENGINE_WARNINGS_AS_ERRORS)
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:C,CXX>:-Werror>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+  endif()
+endif()
 
 add_subdirectory(src)
 add_subdirectory(apps)

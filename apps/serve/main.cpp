@@ -15,19 +15,36 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <signal.h>
+#endif
 
 namespace {
 
 std::atomic<qwengine::serve::HttpServer*> g_server{nullptr};
 
+#if defined(_WIN32)
+// Windows delivers CRT signal handlers on a dedicated thread, so stopping the server is safe.
 void handle_signal(int) {
     qwengine::serve::HttpServer* server = g_server.load();
     if (server != nullptr) { server->stop(); }
 }
+#endif
 
 } // namespace
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    // Block SIGINT/SIGTERM in every thread and handle them synchronously in a dedicated sigwait
+    // thread: HttpServer::stop() takes locks and is not async-signal-safe.
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+#endif
     qwengine::serve::ServeOptions options;
     try {
         options = qwengine::serve::parse_serve_options(argc, argv);
@@ -66,12 +83,42 @@ int main(int argc, char** argv) {
         server.attach(service);
 
         g_server.store(&server);
+#if defined(_WIN32)
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);
+#else
+        std::atomic<bool> shutting_down{false};
+        std::thread signal_thread([&] {
+            for (;;) {
+                int signal_number = 0;
+                if (sigwait(&stop_signals, &signal_number) != 0) continue;
+                if (shutting_down.load()) break;
+                if (auto* active = g_server.load()) active->stop();
+            }
+        });
+        const auto stop_signal_thread = [&] {
+            shutting_down.store(true);
+            pthread_kill(signal_thread.native_handle(), SIGTERM);
+            signal_thread.join();
+        };
+#endif
         if (!options.api_key.empty()) logger->info("bearer API key required");
 
-        const bool ok = server.listen();
+        bool ok = false;
+#if defined(_WIN32)
+        ok = server.listen();
         g_server.store(nullptr);
+#else
+        try {
+            ok = server.listen();
+        } catch (...) {
+            g_server.store(nullptr);
+            stop_signal_thread();
+            throw;
+        }
+        g_server.store(nullptr);
+        stop_signal_thread();
+#endif
         if (!ok) {
             logger->error("listen failed on {}:{}", options.host, options.port);
             return 1;

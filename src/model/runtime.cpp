@@ -24,6 +24,54 @@ constexpr int32_t kDefaultDraftVocab = 32768;
 // Drafter sliding window (DFlash2 / DMTP K/V rings): a prefill writes only the positions within
 // this many tokens before its last snapshot or the sequence's end.
 constexpr int32_t kSwaKeepRing = 2048;
+// Chunk boundaries with snapshot hooks align to engine::kSnapshotInterval (engine/session.h) so
+// snapshots at position % kSnapshotInterval == 0 are not skipped.
+constexpr int32_t kSnapshotChunkAlign = 2048;
+
+// Releases handles created before a later constructor step throws (the destructor does not run for
+// an object whose constructor fails). Disarmed once construction completes.
+struct CudaRuntimeGuard {
+    cudaStream_t* const* streams = nullptr;
+    int nstreams                 = 0;
+    cudaEvent_t** events         = nullptr;
+    int nevents                  = 0;
+    std::unique_ptr<Forward>* forward = nullptr;
+    bool armed                   = true;
+
+    ~CudaRuntimeGuard() {
+        if (!armed) return;
+        for (int i = 0; i < nstreams; ++i) {
+            if (streams[i] && *streams[i]) cudaStreamSynchronize(*streams[i]);
+        }
+        if (forward && *forward) forward->reset();
+        for (int i = 0; i < nstreams; ++i) {
+            if (streams[i] && *streams[i]) {
+                cudaStreamDestroy(*streams[i]);
+                *streams[i] = nullptr;
+            }
+        }
+        for (int i = 0; i < nevents; ++i) {
+            if (events[i] && *events[i]) {
+                cudaEventDestroy(*events[i]);
+                *events[i] = nullptr;
+            }
+        }
+    }
+};
+
+struct CudaEventArrayGuard {
+    cudaEvent_t* events = nullptr;
+    int nevents         = 0;
+
+    ~CudaEventArrayGuard() {
+        for (int i = 0; i < nevents; ++i) {
+            if (events[i]) {
+                cudaEventDestroy(events[i]);
+                events[i] = nullptr;
+            }
+        }
+    }
+};
 
 bool has_mrope_arrays(const VisionPrefillInput* vision) noexcept {
     return vision->mrope_t != nullptr && vision->mrope_h != nullptr && vision->mrope_w != nullptr;
@@ -151,6 +199,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         throw std::invalid_argument("max_context exceeds model max_position_embeddings (" +
                                     std::to_string(config_.max_positions) + ")");
     }
+
+    cudaStream_t* const stream_handles[] = {&stream_, &bg_stream_, &aux_stream_};
+    cudaEvent_t* event_handles[]         = {&stage_done_[0], &stage_done_[1]};
+    CudaRuntimeGuard handles_guard{stream_handles, 3, event_handles, 2, &forward_};
 
     CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost));
     int least_prio = 0, greatest_prio = 0;
@@ -361,27 +413,20 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             const std::size_t sbytes = static_cast<std::size_t>(ple_store_->shard_bytes());
             PinnedHostBuffer stage[2] = {PinnedHostBuffer(sbytes), PinnedHostBuffer(sbytes)};
             cudaEvent_t copy_done[2]  = {nullptr, nullptr};
+            CudaEventArrayGuard copy_guard{copy_done, 2};
             CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[0], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&copy_done[1], cudaEventDisableTiming));
-            try {
-                auto* dst_base = static_cast<std::uint8_t*>(ple_vram_.p);
-                for (int s = 0; s < io::kNgramShards; ++s) {
-                    const int slot = s & 1;
-                    if (s >= 2) CUDA_CHECK(cudaEventSynchronize(copy_done[slot]));
-                    ple_store_->read_shard(s, stage[slot].data());
-                    CUDA_CHECK(cudaMemcpyAsync(dst_base + std::size_t(s) * sbytes,
-                                               stage[slot].data(), sbytes, cudaMemcpyHostToDevice,
-                                               stream_));
-                    CUDA_CHECK(cudaEventRecord(copy_done[slot], stream_));
-                }
-                CUDA_CHECK(cudaStreamSynchronize(stream_));
-            } catch (...) {
-                cudaEventDestroy(copy_done[0]);
-                cudaEventDestroy(copy_done[1]);
-                throw;
+            auto* dst_base = static_cast<std::uint8_t*>(ple_vram_.p);
+            for (int s = 0; s < io::kNgramShards; ++s) {
+                const int slot = s & 1;
+                if (s >= 2) CUDA_CHECK(cudaEventSynchronize(copy_done[slot]));
+                ple_store_->read_shard(s, stage[slot].data());
+                CUDA_CHECK(cudaMemcpyAsync(dst_base + std::size_t(s) * sbytes,
+                                           stage[slot].data(), sbytes, cudaMemcpyHostToDevice,
+                                           stream_));
+                CUDA_CHECK(cudaEventRecord(copy_done[slot], stream_));
             }
-            cudaEventDestroy(copy_done[0]);
-            cudaEventDestroy(copy_done[1]);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
 
             const io::PleParams& pp    = ple_store_->params();
             ple_device_table_.data     = static_cast<const std::uint8_t*>(ple_vram_.p);
@@ -442,27 +487,31 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     spdlog::info("runtime ready in {:.1f} s: {}", secs, summary());
+    handles_guard.armed = false;
 }
 
 ModelRuntime::~ModelRuntime() {
+    if (stream_) cudaStreamSynchronize(stream_);
+    forward_.reset();
+    if (bg_stream_) {
+        cudaStreamSynchronize(bg_stream_);
+        cudaStreamDestroy(bg_stream_);
+        bg_stream_ = nullptr;
+    }
+    if (aux_stream_) {
+        cudaStreamSynchronize(aux_stream_);
+        cudaStreamDestroy(aux_stream_);
+        aux_stream_ = nullptr;
+    }
+    for (auto& ev : stage_done_) {
+        if (ev) {
+            cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+    }
     if (stream_) {
-        cudaStreamSynchronize(stream_);
-        forward_.reset();
-        if (bg_stream_) {
-            cudaStreamSynchronize(bg_stream_);
-            cudaStreamDestroy(bg_stream_);
-        }
-        if (aux_stream_) {
-            cudaStreamSynchronize(aux_stream_);
-            cudaStreamDestroy(aux_stream_);
-        }
-        for (auto& ev : stage_done_) {
-            if (ev) {
-                cudaEventDestroy(ev);
-                ev = nullptr;
-            }
-        }
         cudaStreamDestroy(stream_);
+        stream_ = nullptr;
     }
 }
 
@@ -705,8 +754,10 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
-        // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
-        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
+        // Snapshot hooks see every kSnapshotChunkAlign boundary even with nondivisor chunks.
+        if (hooks && hooks->after_chunk) {
+            T = std::min(T, kSnapshotChunkAlign - position_ % kSnapshotChunkAlign);
+        }
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
@@ -891,7 +942,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
         if (dmtp_weights_.loaded()) {
-            forward_->dmtp_context_materialize(T, nullptr, nullptr, p0, stream_);
+            forward_->dmtp_context_materialize(T, nullptr, nullptr, p0, stream_, skip_swa);
         }
     }
     if (!async_pipe) CUDA_CHECK(cudaStreamSynchronize(stream_));

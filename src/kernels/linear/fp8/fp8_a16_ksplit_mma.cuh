@@ -302,6 +302,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
         }
         // Ranks > 0 keep their shared memory alive until rank 0 has read it.
         cluster.sync();
+#else
+        __trap();
 #endif
         if (k_rank != 0) return;
     }

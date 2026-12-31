@@ -9,6 +9,8 @@
 
 #include <cstdint>
 
+#include "kernels/common/l2.cuh"
+
 namespace qwengine::kernels {
 
 enum class Cache { ca, cg };
@@ -45,11 +47,13 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src)
+                     : "memory");
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes)
+                     : "memory");
     }
 }
 
@@ -62,11 +66,13 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes)
+                     : "memory");
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
                      :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes)
+                     : "memory");
     }
 }
 
@@ -75,13 +81,7 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
 // small activation and record working set resident across layers instead of writing it back and
 // refetching it every layer. Tiles that several token-tile CTAs reuse keep the normal priority.
 __device__ __forceinline__ unsigned long long l2_weight_policy(bool read_once) {
-    unsigned long long policy;
-    if (read_once) {
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    } else {
-        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(policy));
-    }
-    return policy;
+    return read_once ? l2::policy<l2::Evict::first>() : l2::policy<l2::Evict::normal>();
 }
 
 // 16-byte cp.async.cg whose L2 fill carries `policy` (see l2_weight_policy). CUDA 13.1's ptxas
@@ -89,10 +89,11 @@ __device__ __forceinline__ unsigned long long l2_weight_policy(bool read_once) {
 // run time), so toolkits before the validated 13.4 issue the fill without the hint.
 __device__ __forceinline__ void cp_async_cg_policy(void* smem_dst, const void* gmem_src,
                                                    unsigned long long policy) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4)
+#if QWENGINE_L2_HINTS
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
                  :
-                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy));
+                 : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy)
+                 : "memory");
 #else
     static_cast<void>(policy);
     cp_async<16, Cache::cg>(smem_dst, gmem_src);
@@ -102,16 +103,20 @@ __device__ __forceinline__ void cp_async_cg_policy(void* smem_dst, const void* g
 // Stores a key whose consumer runs after a larger weight stream: the evict-last fill keeps the
 // line in L2 until that consumer reads it.
 __device__ __forceinline__ void store_u64_evict_last(std::uint64_t* dst, std::uint64_t value) {
-    unsigned long long policy;
-    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
-    asm volatile("st.global.L2::cache_hint.b64 [%0], %1, %2;\n" ::"l"(dst), "l"(value), "l"(policy)
-                 : "memory");
+    if constexpr (l2::hinted<l2::Evict::last>) {
+        const std::uint64_t policy = l2::policy<l2::Evict::last>();
+        asm volatile("st.global.L2::cache_hint.b64 [%0], %1, %2;\n" ::"l"(dst), "l"(value),
+                     "l"(policy)
+                     : "memory");
+    } else {
+        asm volatile("st.global.b64 [%0], %1;\n" ::"l"(dst), "l"(value) : "memory");
+    }
 }
 
 // Invalidates the 128-byte L2 line at `line` without writing it back. Only for lines whose data
 // is dead: every later read of the line must follow a new write.
 __device__ __forceinline__ void discard_l2_line(const void* line) {
-    asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(line) : "memory");
+    l2::discard_line(line);
 }
 
 // Requests the L2 line holding `address` without waiting for it or touching registers.
@@ -119,12 +124,14 @@ __device__ __forceinline__ void prefetch_l2(const void* address) {
     asm volatile("prefetch.global.L2 [%0];\n" ::"l"(address));
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups) : "memory");
 }
 
 template <int Bytes>

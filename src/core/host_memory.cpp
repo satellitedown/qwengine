@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,7 +18,12 @@ namespace qwengine {
 namespace {
 
 std::size_t align_huge(std::size_t bytes) {
-    return (bytes + kHugePageBytes - 1) / kHugePageBytes * kHugePageBytes;
+    static_assert(kHugePageBytes != 0 && (kHugePageBytes & (kHugePageBytes - 1)) == 0);
+    if (bytes == 0) return 0;
+    if (bytes > std::numeric_limits<std::size_t>::max() - (kHugePageBytes - 1)) {
+        throw std::overflow_error("HostRegion: size overflows 2 MiB alignment");
+    }
+    return (bytes + kHugePageBytes - 1) & ~(kHugePageBytes - 1);
 }
 
 } // namespace

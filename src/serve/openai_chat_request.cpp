@@ -257,7 +257,8 @@ void validate_compatibility_hints(const Json& body) {
     }
 }
 
-void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index) {
+void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index,
+                         const RequestLimits& limits) {
     if (content.is_string()) {
         turn.content.push_back(
             ContentPart{.text = content.get<std::string>(), .type_raw = "text"});
@@ -288,6 +289,10 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
             }
             parsed.text = part.at("refusal").get<std::string>();
         } else if (type == "image_url" || type == "image") {
+            if (!limits.image_input) {
+                bad_request("image input is disabled on this server (--no-vision)", "messages",
+                            "modality_not_supported");
+            }
             std::string url;
             if (part.contains("image_url")) {
                 const Json& img = part.at("image_url");
@@ -441,7 +446,8 @@ void validate_non_tool_call_id(const Json& item) {
     }
 }
 
-ChatTurn parse_tool_message(const Json& item, std::size_t index, bool legacy_function) {
+ChatTurn parse_tool_message(const Json& item, std::size_t index, bool legacy_function,
+                            const RequestLimits& limits) {
     if (item.contains("tool_calls") && !item.at("tool_calls").is_null()) {
         if (!item.at("tool_calls").is_array()) {
             bad_request("tool_calls must be an array", "messages");
@@ -467,11 +473,12 @@ ChatTurn parse_tool_message(const Json& item, std::size_t index, bool legacy_fun
     if (item.contains("tool_call_id") && item.at("tool_call_id").is_string()) {
         turn.tool_call_id = item.at("tool_call_id").get<std::string>();
     }
-    parse_content_parts(item.at("content"), turn, index);
+    parse_content_parts(item.at("content"), turn, index, limits);
     return turn;
 }
 
-ChatTurn parse_assistant_message(const Json& item, std::size_t index) {
+ChatTurn parse_assistant_message(const Json& item, std::size_t index,
+                                 const RequestLimits& limits) {
     if (item.contains("audio") && !item.at("audio").is_null()) {
         bad_request("assistant audio history requires resolving a previous audio response, which "
                     "qwengine cannot provide",
@@ -486,7 +493,7 @@ ChatTurn parse_assistant_message(const Json& item, std::size_t index) {
     }
     const std::optional<std::string> reasoning = parse_assistant_reasoning(item, index);
     if (item.contains("content") && !item.at("content").is_null()) {
-        parse_content_parts(item.at("content"), turn, index);
+        parse_content_parts(item.at("content"), turn, index, limits);
     }
     if (item.contains("refusal") && !item.at("refusal").is_null()) {
         if (!item.at("refusal").is_string()) {
@@ -502,7 +509,8 @@ ChatTurn parse_assistant_message(const Json& item, std::size_t index) {
     return turn;
 }
 
-ChatTurn parse_regular_message(const Json& item, std::size_t index, ChatRole role) {
+ChatTurn parse_regular_message(const Json& item, std::size_t index, ChatRole role,
+                               const RequestLimits& limits) {
     if (item.contains("tool_calls") && !item.at("tool_calls").is_null()) {
         if (!item.at("tool_calls").is_array()) {
             bad_request("tool_calls must be an array", "messages");
@@ -517,11 +525,11 @@ ChatTurn parse_regular_message(const Json& item, std::size_t index, ChatRole rol
 
     ChatTurn turn;
     turn.role = role;
-    parse_content_parts(item.at("content"), turn, index);
+    parse_content_parts(item.at("content"), turn, index, limits);
     return turn;
 }
 
-ChatTurn parse_message(const Json& item, std::size_t index) {
+ChatTurn parse_message(const Json& item, std::size_t index, const RequestLimits& limits) {
     if (!item.is_object() || !item.contains("role") || !item.at("role").is_string()) {
         bad_request("message " + std::to_string(index) + " must be an object with a string role",
                     "messages");
@@ -534,13 +542,15 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     if (legacy_function) { (void)require_function_name(item, "messages"); }
     validate_non_assistant_fields(item, role);
 
-    if (role == ChatRole::Tool) { return parse_tool_message(item, index, legacy_function); }
+    if (role == ChatRole::Tool) {
+        return parse_tool_message(item, index, legacy_function, limits);
+    }
     validate_non_tool_call_id(item);
-    if (role == ChatRole::Assistant) { return parse_assistant_message(item, index); }
-    return parse_regular_message(item, index, role);
+    if (role == ChatRole::Assistant) { return parse_assistant_message(item, index, limits); }
+    return parse_regular_message(item, index, role, limits);
 }
 
-void parse_messages(const Json& body, GenerationRequest& output) {
+void parse_messages(const Json& body, const RequestLimits& limits, GenerationRequest& output) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
     if (!messages.is_array() || messages.empty()) {
@@ -548,7 +558,7 @@ void parse_messages(const Json& body, GenerationRequest& output) {
     }
     output.messages.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
-        output.messages.push_back(parse_message(messages.at(index), index));
+        output.messages.push_back(parse_message(messages.at(index), index, limits));
     }
 }
 
@@ -876,7 +886,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tools(body, limits, output.generation);
     parse_tool_choice(body, output.generation);
     parse_parallel_tool_calls(body, output.generation);
-    parse_messages(body, output.generation);
+    parse_messages(body, limits, output.generation);
     parse_stop(body, output.generation);
     parse_sampling(body, output.generation);
     parse_stream_options(body, output);

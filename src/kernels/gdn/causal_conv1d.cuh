@@ -116,7 +116,10 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     pdl_trigger();
     const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t c2 = 2 * p;
-    if (c2 >= kConvC) { return; }
+    if (c2 >= kConvC) {
+        pdl_wait();
+        return;
+    }
     const int b            = static_cast<int>(blockIdx.y);
     const std::int32_t sl  = pdl_load_settled(&control[b].source_slot);
     const float4 w0        = conv_weight(weight, c2);
@@ -152,7 +155,10 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     pdl_trigger();
     const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t c2 = 2 * p;
-    if (c2 >= kConvC) { return; }
+    if (c2 >= kConvC) {
+        pdl_wait();
+        return;
+    }
     const int b            = static_cast<int>(blockIdx.y);
     const std::int32_t sl  = pdl_load_settled(&control[b].source_slot);
     const float4 w0        = conv_weight(weight, c2);
@@ -165,13 +171,13 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
     std::int32_t write_bank = 0;
+    pdl_wait();
     if (pf.commit > 0) {
         store_vec(history + c2, s0);
         store_vec(history + kConvC + c2, s1);
         store_vec(history + 2 * kConvC + c2, s2);
         write_bank = pf.bank ^ 1;
     }
-    pdl_wait();
     const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(b * tokens) * kXLd + c2;
     __nv_bfloat16* out_b    = out + static_cast<std::int64_t>(b * tokens) * kConvC + c2;
     __nv_bfloat16* rec_base =

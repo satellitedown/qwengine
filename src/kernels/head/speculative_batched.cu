@@ -100,10 +100,6 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_batched_partial_top
         return;
     }
     const SamplingWorkspace workspace = entry_workspace(workspace_base, slice_bytes, b);
-    if (tile == 0 && threadIdx.x == 0) {
-        workspace.group_done[col] = 0;
-        if (col == 0) { *workspace.speculative_finalize_count = 0; }
-    }
 
     const int warp          = static_cast<int>(threadIdx.x) >> 5;
     const int lane          = static_cast<int>(threadIdx.x) & 31;
@@ -115,6 +111,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_batched_partial_top
 
     pdl_wait();
     const float* row = pdl_coherent(logits) + base;
+    if (tile == 0 && threadIdx.x == 0) {
+        workspace.group_done[col] = 0;
+        if (col == 0) { *workspace.speculative_finalize_count = 0; }
+    }
 
     if (greedy && !relaxed) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];

@@ -250,12 +250,14 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     const std::size_t cb_bytes       = cb_elems * sizeof(std::uint16_t);
     const std::size_t cb_total_bytes = align_up(cb_bytes) + align_up(cb_bytes);
 
-    int force_cb_vram = -1;
-    if (const char* env = std::getenv("QWENGINE_DFLASH_CODEBOOK_VRAM")) {
-        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
-        else if (std::strcmp(env, "1") == 0) force_cb_vram = 1;
-    } else if (const char* env = std::getenv("QWENGINE_EMBED_VRAM")) {
-        if (std::strcmp(env, "0") == 0) force_cb_vram = 0;
+    int force_cb_vram         = -1;
+    const char* codebook_env  = std::getenv("QWENGINE_DFLASH_CODEBOOK_VRAM");
+    if (codebook_env != nullptr && codebook_env[0] != '\0') {
+        if (std::strcmp(codebook_env, "0") == 0) force_cb_vram = 0;
+        else if (std::strcmp(codebook_env, "1") == 0) force_cb_vram = 1;
+    } else if (const char* env = std::getenv("QWENGINE_EMBED_VRAM");
+               env != nullptr && std::strcmp(env, "0") == 0) {
+        force_cb_vram = 0;
     }
     std::size_t free_vram = 0, total_vram = 0;
     const bool cb_in_vram =

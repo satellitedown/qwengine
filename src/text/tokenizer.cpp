@@ -857,6 +857,16 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
             added_token_candidates_[static_cast<unsigned char>(content.front())].push_back(index);
         }
     }
+    for (auto& candidates : added_token_candidates_) {
+        std::sort(candidates.begin(), candidates.end(), [this](std::size_t lhs, std::size_t rhs) {
+            const AddedToken& left  = added_tokens_[lhs];
+            const AddedToken& right = added_tokens_[rhs];
+            if (left.content.size() != right.content.size()) {
+                return left.content.size() > right.content.size();
+            }
+            return left.id < right.id;
+        });
+    }
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
     }

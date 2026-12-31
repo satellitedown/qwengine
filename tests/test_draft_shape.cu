@@ -4,6 +4,8 @@
 //      renormalised, zeros elsewhere.
 //   3. the pick never lands on a zero-probability candidate (u up to 1 - 2^-24).
 //   4. on an even u grid the pick frequencies equal the shaped probabilities.
+#include "core/arena.h"
+#include "core/device.h"
 #include "kernels/head/sampling_device.cuh"
 
 #include <cuda_runtime.h>
@@ -51,19 +53,21 @@ struct Run {
 static Run launch(const std::vector<float>& scores, const std::vector<float>& u, float t,
                   float scale, float cut) {
     const int n = static_cast<int>(u.size());
-    float *ds, *du, *dp;
-    int* dk;
-    cudaMalloc(&ds, scores.size() * 4);
-    cudaMalloc(&du, u.size() * 4);
-    cudaMalloc(&dp, std::size_t(n) * kN * 4);
-    cudaMalloc(&dk, std::size_t(n) * 4);
-    cudaMemcpy(ds, scores.data(), scores.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(du, u.data(), u.size() * 4, cudaMemcpyHostToDevice);
-    shape_kernel<<<(n + 127) / 128, 128>>>(ds, du, n, t, scale, cut, dp, dk);
+    DeviceBuffer ds(scores.size() * sizeof(float));
+    DeviceBuffer du(u.size() * sizeof(float));
+    DeviceBuffer dp(std::size_t(n) * kN * sizeof(float));
+    DeviceBuffer dk(std::size_t(n) * sizeof(int));
+    CUDA_CHECK(cudaMemcpy(ds.p, scores.data(), ds.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(du.p, u.data(), du.bytes, cudaMemcpyHostToDevice));
+    shape_kernel<<<(n + 127) / 128, 128>>>(static_cast<const float*>(ds.p),
+                                           static_cast<const float*>(du.p), n, t, scale, cut,
+                                           static_cast<float*>(dp.p), static_cast<int*>(dk.p));
+    CUDA_CHECK(cudaGetLastError());
     Run r{std::vector<float>(std::size_t(n) * kN), std::vector<int>(n)};
-    cudaMemcpy(r.probs.data(), dp, r.probs.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(r.pick.data(), dk, r.pick.size() * 4, cudaMemcpyDeviceToHost);
-    cudaFree(ds), cudaFree(du), cudaFree(dp), cudaFree(dk);
+    CUDA_CHECK(cudaMemcpy(r.probs.data(), dp.p, r.probs.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(
+        cudaMemcpy(r.pick.data(), dk.p, r.pick.size() * sizeof(int), cudaMemcpyDeviceToHost));
     return r;
 }
 

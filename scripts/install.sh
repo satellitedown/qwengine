@@ -72,6 +72,20 @@ MIN_GPU_MIB=22528
 HIGH_VRAM_MIB=30720
 CONFIG="$HOME/.config/qwengine/env"
 
+TEMP_PATHS=()
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  if (( ${#TEMP_PATHS[@]} > 0 )); then
+    rm -rf -- "${TEMP_PATHS[@]}" || true
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 confirm() {
   local answer
   printf 'Warning: %s\n' "$1" >&2
@@ -130,9 +144,11 @@ arch_label() {
 
 validate_cuda_arch_list() {
   local list="$1" entry
+  case "$list" in
+    ''|';'*|*';'|*';;'*) return 1 ;;
+  esac
   local IFS=';'
   read -r -a _entries <<< "$list"
-  (( ${#_entries[@]} > 0 )) || return 1
   for entry in "${_entries[@]}"; do
     [[ "$entry" =~ ^(80|86|89|90|90a|100|100a|120|120a|121|121a)(-(real|virtual))?$ ]] || return 1
   done
@@ -358,6 +374,7 @@ elif command -v uv >/dev/null; then
 else
   echo "Installing uv from https://astral.sh/uv/install.sh into .tools/bin (no shell profile changes)."
   installer="$(mktemp)"
+  TEMP_PATHS+=("$installer")
   if ! curl --fail --show-error --location --proto '=https' --tlsv1.2 https://astral.sh/uv/install.sh --output "$installer"; then
     rm -f -- "$installer"
     fail 'Could not download the uv installer. Check your connection and rerun.'
@@ -444,7 +461,7 @@ PY
 # When a previous manifest JSON is passed via stdin and has a different revision, only files
 # whose manifest pin changed are hashed first (e.g. ~14.8 GB instead of all 46.1 GB).
 inspect_model_upgrade() {
-  "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" "$HASH_CACHE" <<'PY'
+  "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" "$HASH_CACHE" "${1:-}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -456,7 +473,7 @@ with open(manifest_path, encoding="utf-8") as stream:
     model = json.load(stream)["model"]
 files = model["files"]
 
-prev_raw = sys.stdin.read().strip()
+prev_raw = sys.argv[4].strip()
 prev_files = None
 if prev_raw:
     try:
@@ -605,6 +622,64 @@ print(missing)
 PY
 }
 
+# In --update-from mode, print the bytes of DFlash2 files needing download. Pins identical to
+# the previous manifest are trusted after a size check; otherwise files are verified by SHA-256.
+dflash_check_update() {
+  "$PYTHON" - "$ROOT/runtime-manifest.json" "$MODEL_DIR" "$prev_manifest" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    df = json.load(stream).get("dflash2")
+if not df:
+    print(0)
+    sys.exit(0)
+base = os.path.join(sys.argv[2], df["subdirectory"])
+prev_df = None
+if sys.argv[3].strip():
+    try:
+        prev_df = json.loads(sys.argv[3]).get("dflash2")
+    except Exception:
+        prev_df = None
+if (
+    isinstance(prev_df, dict)
+    and prev_df.get("revision") == df["revision"]
+    and prev_df.get("files") == df["files"]
+):
+    for name, meta in df["files"].items():
+        try:
+            if os.path.getsize(os.path.join(base, name)) == meta["size"]:
+                continue
+        except OSError:
+            pass
+        break
+    else:
+        print(0)
+        sys.exit(0)
+bad = 0
+mismatched = False
+for name, meta in df["files"].items():
+    path = os.path.join(base, name)
+    try:
+        if os.path.getsize(path) == meta["size"]:
+            with open(path, "rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == meta["sha256"]:
+                    continue
+    except OSError:
+        pass
+    mismatched = True
+    bad += meta["size"]
+print(max(bad, 1) if mismatched else 0)
+PY
+}
+
+prev_manifest=""
+if [[ "$MODE" == update && -n "$UPDATE_FROM" ]]; then
+  prev_manifest="$(git -C "$ROOT" show "$UPDATE_FROM:runtime-manifest.json" 2>/dev/null)" || prev_manifest=""
+fi
+
 missing_bytes="$(model_missing_bytes)"
 dflash_download=1
 if [[ "${QWENGINE_NO_DFLASH:-0}" == 1 || "$dflash_setting" == none || "$dflash_setting" == off ]]; then
@@ -620,7 +695,13 @@ dflash_missing=0
 if [[ "$dflash_download" == 1 ]]; then
   dflash_missing="$(dflash_missing_bytes)"
   if [[ "$MODE" != download && "$dflash_missing" == 0 ]]; then
-    dflash_download=0
+    if [[ "$MODE" == update ]]; then
+      dflash_missing="$(dflash_check_update)"
+      [[ "$dflash_missing" =~ ^[0-9]+$ ]] || fail 'Cannot inspect existing DFlash2 files.'
+    fi
+    if [[ "$dflash_missing" == 0 ]]; then
+      dflash_download=0
+    fi
   fi
 fi
 download=1
@@ -632,11 +713,7 @@ model_total_files=0
 model_kept_bytes=0
 if [[ "$MODE" != download && "$missing_bytes" == 0 ]]; then
   if [[ "$MODE" == update ]]; then
-    prev_manifest=""
-    if [[ -n "$UPDATE_FROM" ]]; then
-      prev_manifest="$(git -C "$ROOT" show "$UPDATE_FROM:runtime-manifest.json" 2>/dev/null)" || prev_manifest=""
-    fi
-    mapfile -t upgrade_info < <(printf '%s' "$prev_manifest" | inspect_model_upgrade)
+    mapfile -t upgrade_info < <(inspect_model_upgrade "$prev_manifest")
     [[ ${#upgrade_info[@]} == 4 ]] || fail 'Cannot inspect existing model files.'
     model_upgrade_files="${upgrade_info[0]:-0}"
     model_total_files="${upgrade_info[1]:-0}"
@@ -713,7 +790,7 @@ add_need() {
   where[$device]="$parent"
 }
 if [[ "$MODE" != download ]]; then
-  [[ -f "$CUDA_HOME/lib/libcublasLt.so.13" && -x "$TOOLS/bin/cmake" ]] || add_need "$ROOT" $(( 3 * 1048576 ))
+  [[ -f "$CUDA_HOME/lib/libcublasLt.so.13" && -x "$TOOLS/bin/cmake" ]] || add_need "$ROOT" $(( 5 * 1048576 ))
   [[ -x "$SERVER" ]] || add_need "$ROOT" 1048576
 fi
 if [[ "$download" == 1 && "$upgrade_bytes" != 0 ]]; then
@@ -746,8 +823,12 @@ else
     printf '\nUsing system CUDA toolkit at %s (%s)\n' "$CUDA_HOME" "$("$CUDA_HOME/bin/nvcc" --version | awk '/release/ {print $5, $6}')"
   else
     printf '\nInstalling the CUDA %s toolkit and cuBLAS into .cuda-toolkit/ (about 2 GB on first install)...\n' "$CUDA_VERSION"
-    [[ ! -L "$ROOT/.cuda-toolkit" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
-    "$UV" pip install --python "$PYTHON" --target "$ROOT/.cuda-toolkit" --no-deps "${CUDA_PACKAGES[@]}"
+    cuda_dir="$ROOT/.cuda-toolkit"
+    [[ ! -L "$cuda_dir" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
+    cuda_stage="$cuda_dir.new"
+    rm -rf -- "$cuda_stage"
+    TEMP_PATHS+=("$cuda_stage")
+    "$UV" pip install --python "$PYTHON" --target "$cuda_stage" --no-deps "${CUDA_PACKAGES[@]}"
 
     ensure_link() {
       local target="$1" link="$2"
@@ -757,22 +838,37 @@ else
         ln -s "$target" "$link"
       fi
     }
-    ensure_link lib "$CUDA_HOME/lib64"
-    ensure_link libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
-    ensure_link libcublas.so.13 "$CUDA_HOME/lib/libcublas.so"
-    ensure_link libcublasLt.so.13 "$CUDA_HOME/lib/libcublasLt.so"
+    stage_home="$cuda_stage/nvidia/cu13"
+    ensure_link lib "$stage_home/lib64"
+    ensure_link libcudart.so.13 "$stage_home/lib/libcudart.so"
+    ensure_link libcublas.so.13 "$stage_home/lib/libcublas.so"
+    ensure_link libcublasLt.so.13 "$stage_home/lib/libcublasLt.so"
     for file in bin/nvcc include/cuda_runtime.h include/cuda_fp8.h include/cublasLt.h include/nvtx3/nvToolsExt.h \
       include/crt/host_config.h include/cccl/cuda/std/version nvvm/libdevice/libdevice.10.bc lib/libcudart.so.13 \
       lib/libcublas.so.13 lib/libcublasLt.so.13; do
-      [[ -f "$CUDA_HOME/$file" ]] || fail "Incomplete CUDA toolkit: $file is missing. Rerun the installation."
+      [[ -f "$stage_home/$file" ]] || fail "Incomplete CUDA toolkit: $file is missing. Rerun the installation."
     done
-    [[ "$("$CUDA_HOME/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
+    [[ "$("$stage_home/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
+    # Swap the complete staged toolkit into place so an interrupted update keeps the old one.
+    if [[ -e "$cuda_dir" ]]; then
+      cuda_previous="$cuda_dir.previous"
+      rm -rf -- "$cuda_previous"
+      mv -- "$cuda_dir" "$cuda_previous"
+      if ! mv -- "$cuda_stage" "$cuda_dir"; then
+        mv -- "$cuda_previous" "$cuda_dir" || true
+        fail 'Could not install the new CUDA toolkit; the previous one was restored.'
+      fi
+      rm -rf -- "$cuda_previous"
+    else
+      mv -- "$cuda_stage" "$cuda_dir" || fail 'Could not install the CUDA toolkit.'
+    fi
   fi
 
   probe_arch="${CUDA_ARCH##*;}"
   probe_arch="${probe_arch%-real}"
   probe_arch="${probe_arch%-virtual}"
   probe="$(mktemp -d)"
+  TEMP_PATHS+=("$probe")
   printf '#include <concepts>\n#include <span>\n__global__ void k() {}\nint main() { k<<<1, 1>>>(); return 0; }\n' > "$probe/probe.cu"
   if [[ -n "${CUDAHOSTCXX:-}" ]]; then
     candidates=("$CUDAHOSTCXX")
@@ -829,6 +925,7 @@ else
   "$SERVER" --help >/dev/null || fail "The built server does not run ($SERVER); see the error above."
 
   # scripts/qwengine reads the serving profile from here, so serving needs no JSON parser.
+  TEMP_PATHS+=("$PROFILE.tmp")
   "$PYTHON" - "$ROOT/runtime-manifest.json" "$CUDA_ARCH" "$VRAM_TIER" "$PROFILE_CTX" "$PROFILE_PREFILL_CHUNK" > "$PROFILE.tmp" <<'PY'
 import json
 import shlex

@@ -1222,7 +1222,7 @@ void launch_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
     attrs[1].id            = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[1].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs    = attrs;
-    cfg.numAttrs = 2;
+    cfg.numAttrs = current_device_supports_pdl() ? 2 : 1;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, gr_norm_down_kernel<Inject, Chunk, FuseRows, Exact, Int8, H64>, X,
                                   int(tokens), hc_norm, inject, codes, scales, Xn, inj, r));
 #endif

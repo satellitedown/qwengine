@@ -11,12 +11,18 @@
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
+#include <stb/stb_image.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace qwengine::text {
 namespace {
@@ -170,6 +176,184 @@ void validate(const ResolvedSamplingParameters& sampling) {
         throw std::invalid_argument("presence_penalty must be in [-2,2]");
     if (sampling.frequency_penalty < -2.0F || sampling.frequency_penalty > 2.0F)
         throw std::invalid_argument("frequency_penalty must be in [-2,2]");
+}
+
+constexpr int32_t kMaxDecodeDimension        = 32768;
+constexpr std::size_t kImageHeaderPrefixSize = 256U * 1024U;
+
+struct DecodedImagePrefix {
+    std::vector<std::uint8_t> bytes;
+    bool truncated = false;
+};
+
+DecodedImagePrefix decode_base64_image_prefix(std::string_view input, std::size_t max_bytes,
+                                              std::size_t prefix_limit) {
+    static constexpr std::array<std::int8_t, 256> kTable = [] {
+        std::array<std::int8_t, 256> table{};
+        table.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) {
+            table[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'A');
+        }
+        for (int c = 'a'; c <= 'z'; ++c) {
+            table[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(26 + c - 'a');
+        }
+        for (int c = '0'; c <= '9'; ++c) {
+            table[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(52 + c - '0');
+        }
+        table[static_cast<std::size_t>('+')] = 62;
+        table[static_cast<std::size_t>('/')] = 63;
+        table[static_cast<std::size_t>('-')] = 62;
+        table[static_cast<std::size_t>('_')] = 63;
+        return table;
+    }();
+
+    DecodedImagePrefix out;
+    out.bytes.reserve(std::min<std::size_t>(prefix_limit, (input.size() / 4) * 3 + 3));
+    std::uint32_t buffer = 0;
+    int bits             = 0;
+    std::size_t total    = 0;
+    for (const unsigned char ch : input) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '=') break;
+        const std::int8_t value = kTable[ch];
+        if (value < 0) {
+            throw std::invalid_argument("invalid base64 character in image data URI");
+        }
+        buffer = (buffer << 6) | static_cast<std::uint32_t>(value);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (total >= max_bytes) {
+                throw std::invalid_argument("decoded image exceeds maximum size limit");
+            }
+            const auto byte = static_cast<std::uint8_t>((buffer >> bits) & 0xFFU);
+            if (out.bytes.size() < prefix_limit) {
+                out.bytes.push_back(byte);
+            } else {
+                out.truncated = true;
+            }
+            ++total;
+        }
+    }
+    if (total == 0) { throw std::invalid_argument("empty image data URI payload"); }
+    return out;
+}
+
+bool is_webp_bytes(const std::vector<std::uint8_t>& bytes) noexcept {
+    return bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+           std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+}
+
+bool read_webp_dimensions(const std::vector<std::uint8_t>& bytes, int32_t& width,
+                          int32_t& height) noexcept {
+    if (bytes.size() < 25) return false;
+    const std::uint8_t* data = bytes.data();
+    if (std::memcmp(data + 12, "VP8X", 4) == 0) {
+        if (bytes.size() < 30) return false;
+        width = (static_cast<int32_t>(data[24]) | (static_cast<int32_t>(data[25]) << 8) |
+                 (static_cast<int32_t>(data[26]) << 16)) +
+                1;
+        height = (static_cast<int32_t>(data[27]) | (static_cast<int32_t>(data[28]) << 8) |
+                  (static_cast<int32_t>(data[29]) << 16)) +
+                 1;
+        return width > 0 && height > 0;
+    }
+    if (std::memcmp(data + 12, "VP8 ", 4) == 0) {
+        if (bytes.size() < 30 || data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a) {
+            return false;
+        }
+        width  = (static_cast<int32_t>(data[26]) | (static_cast<int32_t>(data[27]) << 8)) & 0x3FFF;
+        height = (static_cast<int32_t>(data[28]) | (static_cast<int32_t>(data[29]) << 8)) & 0x3FFF;
+        return width > 0 && height > 0;
+    }
+    if (std::memcmp(data + 12, "VP8L", 4) == 0) {
+        if (data[20] != 0x2f) return false;
+        const std::uint32_t bits = static_cast<std::uint32_t>(data[21]) |
+                                   (static_cast<std::uint32_t>(data[22]) << 8) |
+                                   (static_cast<std::uint32_t>(data[23]) << 16) |
+                                   (static_cast<std::uint32_t>(data[24]) << 24);
+        width  = static_cast<int32_t>(bits & 0x3FFFU) + 1;
+        height = static_cast<int32_t>((bits >> 14) & 0x3FFFU) + 1;
+        return true;
+    }
+    return false;
+}
+
+bool read_stbi_dimensions(const std::vector<std::uint8_t>& bytes, int32_t& width,
+                          int32_t& height) noexcept {
+    if (bytes.empty() ||
+        bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    int info_width  = 0;
+    int info_height = 0;
+    int components  = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &info_width,
+                               &info_height, &components) ||
+        info_width <= 0 || info_height <= 0) {
+        return false;
+    }
+    width  = info_width;
+    height = info_height;
+    return true;
+}
+
+std::pair<int32_t, int32_t> image_header_dimensions(std::string_view url,
+                                                    const ImageProcessOptions& options) {
+    if (url.empty()) { throw std::invalid_argument("image_url must not be empty"); }
+    if (!url.starts_with("data:")) {
+        throw std::invalid_argument(
+            "unsupported image URL scheme (expected data:image/...;base64,...)");
+    }
+    const std::size_t comma = url.find(',');
+    if (comma == std::string_view::npos) {
+        throw std::invalid_argument("malformed data URI: missing comma");
+    }
+    if (url.substr(0, comma).find(";base64") == std::string_view::npos) {
+        throw std::invalid_argument("only base64-encoded image data URIs are supported");
+    }
+    const std::string_view payload = url.substr(comma + 1);
+    const auto parse_dimensions = [](const std::vector<std::uint8_t>& bytes, int32_t& width,
+                                     int32_t& height) {
+        width  = 0;
+        height = 0;
+        if (is_webp_bytes(bytes)) return read_webp_dimensions(bytes, width, height);
+        return read_stbi_dimensions(bytes, width, height);
+    };
+
+    const DecodedImagePrefix prefix =
+        decode_base64_image_prefix(payload, options.max_encoded_bytes, kImageHeaderPrefixSize);
+    int32_t width  = 0;
+    int32_t height = 0;
+    bool decoded   = parse_dimensions(prefix.bytes, width, height);
+    if (!decoded && prefix.truncated) {
+        const DecodedImagePrefix full =
+            decode_base64_image_prefix(payload, options.max_encoded_bytes,
+                                       options.max_encoded_bytes);
+        decoded = parse_dimensions(full.bytes, width, height);
+    }
+    if (!decoded) {
+        throw std::invalid_argument(
+            "image dimensions exceed supported limits or image header is corrupt");
+    }
+    return {width, height};
+}
+
+int32_t count_image_tokens(std::string_view url, const ImageProcessOptions& options) {
+    const auto [width, height] = image_header_dimensions(url, options);
+    const std::int64_t decode_pixel_cap =
+        std::max<std::int64_t>(options.max_pixels, 64LL * 1024 * 1024);
+    if (width > kMaxDecodeDimension || height > kMaxDecodeDimension ||
+        static_cast<std::int64_t>(width) * static_cast<std::int64_t>(height) > decode_pixel_cap) {
+        throw std::invalid_argument(
+            "image dimensions exceed supported limits or image header is corrupt");
+    }
+    const int32_t factor = options.patch_size * options.merge_size;
+    const ResizedDims dims =
+        smart_resize(height, width, factor, options.min_pixels, options.max_pixels);
+    const int32_t grid_h = dims.height / options.patch_size;
+    const int32_t grid_w = dims.width / options.patch_size;
+    return (grid_h / options.merge_size) * (grid_w / options.merge_size);
 }
 
 } // namespace
@@ -380,9 +564,43 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    return static_cast<std::uint32_t>(std::min<std::size_t>(
-        prepare(std::move(input), control).token_ids.size(),
-        std::numeric_limits<std::uint32_t>::max()));
+    check_preparation_control(control, "prompt preparation");
+    const ImageProcessOptions image_options;
+    std::vector<int32_t> image_tokens;
+    for (const auto& msg : input.messages) {
+        for (const auto& part : msg.parts) {
+            if (part.kind == MessagePart::Kind::ImageUrl) {
+                check_preparation_control(control, "image preprocessing");
+                image_tokens.push_back(count_image_tokens(part.image_url, image_options));
+            }
+        }
+    }
+
+    RenderedChat rendered = impl_->render(input, control);
+    const std::vector<TokenId> raw_ids =
+        impl_->encode(rendered, std::numeric_limits<std::size_t>::max());
+    check_preparation_control(control, "tokenization");
+
+    std::size_t total   = 0;
+    std::size_t img_idx = 0;
+    for (const TokenId token : raw_ids) {
+        if (token == dims::kImagePadToken) {
+            if (img_idx >= image_tokens.size()) {
+                throw std::invalid_argument(
+                    "prompt contains more <|image_pad|> placeholders than image parts");
+            }
+            total += static_cast<std::size_t>(std::max<int32_t>(0, image_tokens[img_idx]));
+            ++img_idx;
+        } else {
+            ++total;
+        }
+    }
+    if (img_idx != image_tokens.size()) {
+        throw std::invalid_argument(
+            "chat template did not emit <|image_pad|> for every image part");
+    }
+    return static_cast<std::uint32_t>(
+        std::min<std::size_t>(total, std::numeric_limits<std::uint32_t>::max()));
 }
 
 std::string Frontend::render(const PromptInput& input, const PreparationControl& control) const {

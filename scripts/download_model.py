@@ -11,7 +11,6 @@ $QWENGINE_MODEL_DIR, else <repo>/models/Qwen4-35B-A3B-NVFP4-Abliterated.
 Exit status: 0 verified, 1 missing/mismatching files or download error.
 """
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +23,37 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SPACE_MARGIN = 1 << 30
+
+
+def acquire_lock(lock):
+    """Take an exclusive lock on an open lock file, waiting if another process holds it."""
+    if os.name == "nt":
+        import msvcrt
+
+        fd = lock.fileno()
+        lock.seek(0)
+        if not lock.read(1):
+            lock.write("\0")
+            lock.flush()
+        lock.seek(0)
+        announced = False
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if not announced:
+                    print("Another download into this folder is running; waiting for it...", flush=True)
+                    announced = True
+                time.sleep(0.2)
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another download into this folder is running; waiting for it...", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
 
 
 def validate_artifact(spec, label, dir_key):
@@ -145,13 +175,12 @@ def sync_artifact(spec, destination, label, verify_only):
         return
 
     destination.mkdir(parents=True, exist_ok=True)
-    fd = os.open(destination / ".qwengine-download.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(destination / ".qwengine-download.lock", flags, 0o600)
     with os.fdopen(fd, "r+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("Another download into this folder is running; waiting for it...", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire_lock(lock)
         present = [
             name for name in files if (destination / name).exists() or (destination / name).is_symlink()
         ]

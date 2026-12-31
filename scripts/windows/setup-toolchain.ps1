@@ -11,7 +11,7 @@ if (-not (Test-Path "$tc\Scripts\python.exe")) {
     if (Get-Command py -ErrorAction SilentlyContinue) { & py -3 -m venv $tc } else { & python -m venv $tc }
 }
 $pkgs = @($manifest.runtime.cuda_packages) + @($manifest.runtime.build_tools)
-& "$tc\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check @pkgs
+& "$tc\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check --no-deps @pkgs
 if ($LASTEXITCODE -ne 0) { throw 'pip install of the CUDA toolchain failed' }
 
 $cuda = Join-Path $tc 'Lib\site-packages\nvidia\cu13'
@@ -28,9 +28,11 @@ foreach ($dll in 'cublas64_13', 'cublasLt64_13') {
     if (Test-Path $lib) { continue }
     $names = & "$bin\dumpbin.exe" /exports "$cuda\bin\x86_64\$dll.dll" |
         ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)') { $matches[1] } }
+    if ($LASTEXITCODE -ne 0) { throw "dumpbin.exe failed for $dll.dll" }
     $def = Join-Path $cuda "lib\x64\$dll.def"
     Set-Content -Encoding ascii $def (@("LIBRARY $dll.dll", 'EXPORTS') + $names)
     & "$bin\lib.exe" /nologo /machine:x64 /def:$def /out:$lib | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "lib.exe failed for $dll.lib" }
 }
 
 Set-Content -Encoding ascii (Join-Path $tc 'env.bat') @"

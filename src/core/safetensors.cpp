@@ -71,7 +71,11 @@ std::optional<DType> safetensors_to_dtype(std::string_view dtype) {
 
 std::int64_t SafetensorsTensor::numel() const noexcept {
     std::int64_t n = 1;
-    for (std::int64_t d : shape) { n *= d; }
+    for (std::int64_t d : shape) {
+        if (d <= 0) return 0;
+        if (n > std::numeric_limits<std::int64_t>::max() / d) return 0;
+        n *= d;
+    }
     return n;
 }
 
@@ -99,7 +103,14 @@ Tensor SafetensorsTensor::view(void* data) const {
         t.ne[i] = static_cast<std::int32_t>(d);
     }
     t.nb[0] = static_cast<std::int64_t>(dtype_size(t.dtype));
-    for (int i = 1; i < 4; ++i) { t.nb[i] = t.nb[i - 1] * t.ne[i - 1]; }
+    for (int i = 1; i < 4; ++i) {
+        const std::int64_t prev = t.nb[i - 1];
+        const std::int64_t dim  = t.ne[i - 1];
+        if (prev > std::numeric_limits<std::int64_t>::max() / dim) {
+            throw std::overflow_error("tensor " + name + ": stride product overflows int64");
+        }
+        t.nb[i] = prev * dim;
+    }
     return t;
 }
 
@@ -157,7 +168,12 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : path_(path
                 if (!d.is_number_unsigned()) {
                     fail(path_, "tensor " + t.name + " has a non-integer or negative dimension");
                 }
-                t.shape.push_back(static_cast<std::int64_t>(d.get<std::uint64_t>()));
+                const std::uint64_t dim = d.get<std::uint64_t>();
+                if (dim > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                    fail(path_, "tensor " + t.name + " dimension " + std::to_string(dim) +
+                                    " exceeds int64");
+                }
+                t.shape.push_back(static_cast<std::int64_t>(dim));
             }
             const nlohmann::json& offs = e["data_offsets"];
             if (!offs[0].is_number_unsigned() || !offs[1].is_number_unsigned()) {
@@ -319,9 +335,16 @@ SafetensorsModel::SafetensorsModel(const std::filesystem::path& path) {
                                      " is not a file name");
         }
         const std::string file_name = it.value().get<std::string>();
-        auto f                      = by_name.find(file_name);
+        const fs::path rel(file_name);
+        if (file_name.empty() || file_name.find('\0') != std::string::npos ||
+            rel.is_absolute() || rel.has_root_name() || rel.has_root_directory() ||
+            rel.filename() != rel || rel == "." || rel == "..") {
+            throw std::runtime_error(index_path.string() + ": weight_map entry " + it.key() +
+                                     " has an unsafe file name: " + file_name);
+        }
+        auto f = by_name.find(file_name);
         if (f == by_name.end()) {
-            files_.push_back(std::make_unique<SafetensorsFile>(dir / file_name));
+            files_.push_back(std::make_unique<SafetensorsFile>(dir / rel));
             f = by_name.emplace(file_name, files_.back().get()).first;
         }
         const SafetensorsTensor* t = f->second->find(it.key());

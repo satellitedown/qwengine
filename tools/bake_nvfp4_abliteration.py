@@ -72,11 +72,12 @@ def quant_nvfp4_proj_preserve(
     N, K = W_target.shape
     amax = W_target.abs().amax()
     s2 = torch.maximum(orig_s2.to(torch.float32), amax / (6.0 * 448.0)).to(torch.float32)
+    s2_safe = torch.where(s2 > 0, s2, torch.ones_like(s2))
 
     blk = W_target.reshape(N, K // 16, 16)
     bmax = blk.abs().amax(dim=-1)
-    s1_orig_f = orig_s1_fp8.to(torch.float32) * (orig_s2.to(torch.float32) / s2)
-    s1_need_f = torch.where(bmax > 0, bmax / (6.0 * s2), torch.zeros_like(bmax))
+    s1_orig_f = orig_s1_fp8.to(torch.float32) * (orig_s2.to(torch.float32) / s2_safe)
+    s1_need_f = torch.where(bmax > 0, bmax / (6.0 * s2_safe), torch.zeros_like(bmax))
     s1_fp8 = torch.maximum(s1_orig_f, s1_need_f).clamp(max=448.0).to(torch.float8_e4m3fn)
 
     eff = (s1_fp8.to(torch.float32) * s2).repeat_interleave(16, dim=1)
@@ -131,6 +132,8 @@ def main():
     t0 = time.time()
     src = Path(args.src)
     dst = Path(args.dst)
+    if src.resolve() == dst.resolve():
+        ap.error("--src and --dst must be different directories; refusing to overwrite the source checkpoint.")
     dst.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device)
 
@@ -177,7 +180,7 @@ def main():
 
     # Copy all non-safetensors files + link untouched shards
     for p in sorted(src.iterdir()):
-        if p.name.endswith(".safetensors"):
+        if p.name.endswith(".safetensors") or p.name in (".cache", ".qwengine-download.lock"):
             continue
         out_p = dst / p.name
         if p.is_dir():

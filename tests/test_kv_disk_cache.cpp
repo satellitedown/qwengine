@@ -1,5 +1,6 @@
 #include "engine/session.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +8,16 @@
 #include <fstream>
 #include <numeric>
 #include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace qwengine;
@@ -15,11 +25,48 @@ using namespace qwengine::engine;
 
 namespace {
 
-void require(bool cond, const char* msg) {
-    if (!cond) {
-        std::fprintf(stderr, "FAIL: %s\n", msg);
-        std::exit(1);
+unsigned long current_process_id() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+// Per-process temp directory owned by this guard; failures throw and unwind through it.
+class TempDirGuard {
+public:
+    TempDirGuard() {
+        std::random_device rd;
+        const std::uint64_t rnd = (static_cast<std::uint64_t>(rd()) << 32) ^
+                                  static_cast<std::uint64_t>(rd());
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(rnd));
+        dir_ = fs::temp_directory_path() /
+               ("qwengine_test_kv_disk_cache_" + std::to_string(current_process_id()) + "_" + hex);
+        std::error_code ec;
+        fs::create_directories(dir_, ec);
+        if (ec) {
+            const std::string msg = "cannot create temp dir " + dir_.string() + ": " + ec.message();
+            fs::remove_all(dir_, ec);
+            throw std::runtime_error(msg);
+        }
     }
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+    TempDirGuard(const TempDirGuard&)            = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+
+    const fs::path& path() const { return dir_; }
+
+private:
+    fs::path dir_;
+};
+
+void require(bool cond, const char* msg) {
+    if (!cond) throw std::runtime_error(msg);
 }
 
 SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_bytes = 16ULL << 20,
@@ -39,11 +86,10 @@ SessionStore::DiskCacheConfig make_cfg(const fs::path& dir, std::uint64_t max_by
 
 }  // namespace
 
-int main() {
-    const fs::path dir = fs::temp_directory_path() / "qwengine_test_kv_disk_cache";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
+int main()
+try {
+    TempDirGuard temp_dir;
+    const fs::path dir = temp_dir.path();
 
     // 0. Reuse rule. A snapshot at p holds the state after tokens [0, p): it serves a prompt whose
     //    first p tokens match (p <= lcp) and leaves at least one prompt token to feed
@@ -302,8 +348,10 @@ int main() {
         require(m_t2.has_value() && m_t2->position == 420, "turn 2 matched at 420");
     }
 
-    fs::remove_all(dir, ec);
     std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
                 "LRU, vision, branch checkpoint)\n");
     return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: %s\n", e.what());
+    return 1;
 }

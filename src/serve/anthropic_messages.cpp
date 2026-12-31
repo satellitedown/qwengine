@@ -150,7 +150,9 @@ void parse_messages(const Json& body, const RequestLimits& limits, GenerationReq
                     } else if (type == "text") {
                         add_text_part(user, str_field(block, "text"));
                     } else if (type == "image") {
-                        if (!add_image_part(user, block)) {
+                        if (!limits.image_input) {
+                            add_text_part(user, "[image omitted: this server reads text only]");
+                        } else if (!add_image_part(user, block)) {
                             const bool has_source =
                                 block.contains("source") && block.at("source").is_object();
                             add_text_part(user, has_source
@@ -186,6 +188,8 @@ void parse_messages(const Json& body, const RequestLimits& limits, GenerationReq
                         assistant.tool_calls.push_back(std::move(call));
                     }
                 }
+            } else if (!content.is_null()) {
+                bad_request("assistant content must be a string or an array of blocks", "messages");
             }
             out.messages.push_back(std::move(assistant));
         } else {
@@ -234,14 +238,12 @@ void parse_thinking(const Json& body, GenerationRequest& out) {
             out.enable_thinking = false;
         } else if (type == "enabled" || type == "adaptive") {
             out.enable_thinking = true;
-            if (t.contains("budget_tokens") && t.at("budget_tokens").is_number_unsigned()) {
-                const auto raw      = t.at("budget_tokens").get<std::uint64_t>();
-                if (raw == 0) {
+            if (const std::optional<int> budget = optional_int(t, "budget_tokens")) {
+                if (*budget < 1) {
                     bad_request("thinking.budget_tokens must be a positive integer",
                                 "thinking.budget_tokens");
                 }
-                out.thinking_budget = static_cast<std::uint32_t>(
-                    std::min<std::uint64_t>(raw, std::numeric_limits<std::uint32_t>::max()));
+                out.thinking_budget = static_cast<std::uint32_t>(*budget);
             }
         }
     }

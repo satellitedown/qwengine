@@ -45,19 +45,35 @@ if(TARGET qwengine_engine)
   add_executable(qwengine-batch-check profile/qwengine_batch_check.cpp)
   qwengine_internal_includes(qwengine-batch-check)
   target_link_libraries(qwengine-batch-check PRIVATE qwengine_model spdlog::spdlog CUDA::cudart)
-  # --profile (CUPTI kernel activity) when CUPTI is installed (the pip toolkit has none; a system
-  # toolkit's CUPTI is used, its headers searched after the build toolkit's).
+  # --profile (CUPTI kernel activity) when the active CUDA toolkit ships CUPTI (the pip toolkit
+  # does not). Only search that toolkit; a CUPTI from a different toolkit risks header/ABI
+  # mismatch. Callers can still point QWENGINE_CUPTI_INCLUDE_DIR / QWENGINE_CUPTI_LIBRARY at an
+  # explicit installation. Headers are searched after the toolkit's own headers.
   find_path(QWENGINE_CUPTI_INCLUDE_DIR cupti.h
-            HINTS ${CUDAToolkit_INCLUDE_DIRS} ${CUDAToolkit_LIBRARY_ROOT}/extras/CUPTI/include
-                  /opt/cuda/targets/x86_64-linux/include /usr/local/cuda/include
+            HINTS ${CUDAToolkit_INCLUDE_DIRS}
+                  ${CUDAToolkit_ROOT}/extras/CUPTI/include
+                  ${CUDAToolkit_LIBRARY_ROOT}/extras/CUPTI/include
             NO_DEFAULT_PATH)
   find_library(QWENGINE_CUPTI_LIBRARY cupti
-               HINTS ${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_ROOT}/extras/CUPTI/lib64
-                     /opt/cuda/lib64 /usr/local/cuda/lib64)
+               HINTS ${CUDAToolkit_LIBRARY_DIR}
+                     ${CUDAToolkit_ROOT}/extras/CUPTI/lib64
+                     ${CUDAToolkit_ROOT}/extras/CUPTI/lib
+                     ${CUDAToolkit_LIBRARY_ROOT}/extras/CUPTI/lib64
+                     ${CUDAToolkit_LIBRARY_ROOT}/extras/CUPTI/lib
+               NO_DEFAULT_PATH)
   if(QWENGINE_CUPTI_INCLUDE_DIR AND QWENGINE_CUPTI_LIBRARY)
-    target_compile_options(qwengine-batch-check PRIVATE "SHELL:-idirafter ${QWENGINE_CUPTI_INCLUDE_DIR}")
+    if(MSVC)
+      target_include_directories(qwengine-batch-check SYSTEM AFTER PRIVATE
+        ${QWENGINE_CUPTI_INCLUDE_DIR})
+    else()
+      target_compile_options(qwengine-batch-check PRIVATE
+        -idirafter "${QWENGINE_CUPTI_INCLUDE_DIR}")
+    endif()
     target_link_libraries(qwengine-batch-check PRIVATE ${QWENGINE_CUPTI_LIBRARY})
     target_compile_definitions(qwengine-batch-check PRIVATE QWENGINE_HAVE_CUPTI=1)
+    # The CUPTI library can live outside the toolkit's default loader path (extras/CUPTI/lib64).
+    get_filename_component(_qw_cupti_lib_dir "${QWENGINE_CUPTI_LIBRARY}" DIRECTORY)
+    set_property(TARGET qwengine-batch-check APPEND PROPERTY BUILD_RPATH "${_qw_cupti_lib_dir}")
   endif()
 
   add_executable(qwengine-kv-check profile/qwengine_kv_check.cpp)

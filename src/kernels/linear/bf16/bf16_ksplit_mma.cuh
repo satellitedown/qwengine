@@ -122,6 +122,8 @@ __global__ __launch_bounds__(KWarps * 32) void bf16_ksplit_mma_kernel(
         }
         // Ranks > 0 keep their shared memory alive until rank 0 has read it.
         cluster.sync();
+#else
+        __trap();
 #endif
         if (rank != 0) return;
     }
